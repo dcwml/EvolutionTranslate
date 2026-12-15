@@ -201,6 +201,23 @@ $v150PushBad = Rest::postPush( new WP_REST_Request( array( 'post_id' => $v150Pid
 evot_assert( 422 === $v150PushBad->get_status() && 'unknown_id' === ( $v150PushBad->get_data()['rejected']['ffffffff'] ?? '' ), 'v1.5.0 compact /push reports unknown short ids' );
 $v150PushQParam = Rest::postPush( new WP_REST_Request( array( 't' => array( $v150PlaceId => array( 'es' => 'Pida <b1>muestras</b1> hoy' ) ) ), array( 'format' => 'compact', 'post_id' => $v150Pid ) ) );
 evot_assert( 200 === $v150PushQParam->get_status() && 1 === (int) ( $v150PushQParam->get_data()['saved'] ?? 0 ), 'v1.5.0 compact /push also accepts format=compact and post_id as query params' );
+// Finding #4: compactPush(status=1, force_overwrite=false) must NOT overwrite a locked status=2 segment.
+$v150LockResp = Rest::postPush( new WP_REST_Request( array( 'post_id' => $v150Pid, 'format' => 'compact', 'status' => 1, 'force_overwrite' => false, 't' => array( $v150PlaceId => array( 'es' => 'Overwrite attempt <b1>blocked</b1>' ) ) ) ) );
+$v150LockVal  = '';
+foreach ( $mockDb->segments as $s ) {
+	if ( 'es' === $s['lang'] && 0 === strncmp( $s['seg_hash'], $v150PlaceId, strlen( $v150PlaceId ) ) ) {
+		$v150LockVal = (string) $s['translated_text'];
+	}
+}
+evot_assert( 0 === (int) ( $v150LockResp->get_data()['saved'] ?? -1 ) && 'Pida <b1>muestras</b1> hoy' === $v150LockVal, 'v1.5.0 compact /push honors force_overwrite=false and protects status=2 locks against status=1 writes' );
+// Finding #5: non-string JSON values (bool/int) are rejected instead of coerced.
+$v150NonStr = Rest::postPush( new WP_REST_Request( array( 'post_id' => $v150Pid, 'format' => 'compact', 't' => array( $v150PlaceId => array( 'es' => true, 'fr' => 123 ) ) ) ) );
+evot_assert(
+	422 === $v150NonStr->get_status()
+	&& 'expected_string' === ( $v150NonStr->get_data()['rejected'][ $v150PlaceId ]['es'] ?? '' )
+	&& 'expected_string' === ( $v150NonStr->get_data()['rejected'][ $v150PlaceId ]['fr'] ?? '' ),
+	'v1.5.0 rejectReason rejects non-string JSON values (boolean/int) with expected_string'
+);
 $v150LegacyPush = Rest::postPush(
 	new WP_REST_Request(
 		array(
@@ -256,7 +273,7 @@ $v150C = $v150Claim( array() );
 $v150ASrc = array_map( static function ( $it ) { return $it['s']; }, (array) $v150A['items'] );
 $v150BSrc = array_map( static function ( $it ) { return $it['s']; }, (array) $v150B2['items'] );
 evot_assert( 5 === count( $v150ASrc ) && 3 === count( $v150BSrc ) && array() === array_intersect( $v150ASrc, $v150BSrc ) && 8 === count( array_unique( array_merge( $v150ASrc, $v150BSrc ) ) ), 'v1.5.0 /work leases: two concurrent claims receive disjoint item sets covering all 8 items' );
-evot_assert( ! empty( $v150A['more'] ) && $v150A['pkg'] !== $v150B2['pkg'] && 600 === (int) $v150A['lease_s'], 'v1.5.0 /work flags more=true when capped and issues distinct package ids with 600s lease' );
+evot_assert( ! empty( $v150A['more'] ) && $v150A['pkg'] !== $v150B2['pkg'] && 600 === (int) $v150A['lease_s'] && 1 === preg_match( '/^[a-f0-9]{32}$/', (string) $v150A['pkg'] ), 'v1.5.0 /work flags more=true when capped and issues distinct 128-bit (32-hex) package ids with 600s lease' );
 evot_assert( array() === $v150C['items'] && 'leased' === ( $v150C['reason'] ?? '' ) && 3 === (int) $v150C['remaining_posts'], 'v1.5.0 /work third claim gets nothing while leases are active (reason=leased)' );
 
 $v150Translate = static function ( array $pkgData, array $overrides = array() ): array {
@@ -324,28 +341,33 @@ $v150Empty = $v150Claim( array() );
 evot_assert( '{"ok":true,"items":[],"remaining_posts":0}' === json_encode( $v150Empty ), 'v1.5.0 /work returns the tiny {"ok":true,"items":[],"remaining_posts":0} body when nothing is left' );
 unset( $GLOBALS['_evot_mock_get_count'] );
 
-// POST /work (JSON body) + non-translatable token verbatim autofill (status=1, omitted from items).
-$v150TokPid = 7718;
-$v150TokSku = 'M2059-XL';
-$v150TokTxt = 'Hand-stitched leather headboard';
+// POST /work (JSON body) + non-translatable token verbatim autofill (status=1, integrity-checked, omitted from items).
+$v150TokPid   = 7718;
+$v150TokSku   = 'M2059-XL';
+$v150TokLong  = str_repeat( '1234567890', 7 ); // 70-char numeric token in title ctx fails validateIntegrity (title>65).
+$v150TokTxt   = 'Hand-stitched leather headboard';
 $GLOBALS['_evot_mock_post_meta'][ $v150TokPid ]['_evot_seg_index'] = array(
-	BundleStore::hash( $v150TokSku ) => array( 'body', $v150TokSku ),
-	BundleStore::hash( $v150TokTxt ) => array( 'body', $v150TokTxt ),
+	BundleStore::hash( $v150TokSku )  => array( 'body', $v150TokSku ),
+	BundleStore::hash( $v150TokLong ) => array( 'title', $v150TokLong ),
+	BundleStore::hash( $v150TokTxt )  => array( 'body', $v150TokTxt ),
 );
-$GLOBALS['_evot_mock_post_meta'][ $v150TokPid ]['_evot_seg_index_at'] = '2026-12-09 01:00:05';
+$GLOBALS['_evot_mock_post_meta'][ $v150TokPid ]['_evot_seg_index_at']     = '2026-12-09 01:00:05';
+$GLOBALS['_evot_mock_post_meta'][ $v150TokPid ]['_evot_seg_index_source'] = 'loopback';
 $mockDb->postsMap[ $v150TokPid ] = array( 'post_status' => 'publish', 'post_type' => 'page', 'post_title' => 'Headboard' );
 $mockDb->queue[] = array( 'id' => 77181, 'post_id' => $v150TokPid, 'lang' => 'es', 'reason' => 'modified', 'status' => 'pending', 'attempts' => 0, 'updated_at' => '2026-12-09 01:00:00' );
 $v150PostWork = Rest::getWork( new WP_REST_Request( array( 'lang' => 'es', 'include_js' => 0, 'lease' => 0 ) ) )->get_data();
 $v150SkuStatus = 0;
+$v150PostWorkSrcs = array_map( static function ( $it ) { return $it['s']; }, (array) ( $v150PostWork['items'] ?? array() ) );
 foreach ( $mockDb->segments as $s ) {
 	if ( 'es' === $s['lang'] && BundleStore::hash( $v150TokSku ) === $s['seg_hash'] ) {
 		$v150SkuStatus = (int) $s['status'];
 	}
 }
 evot_assert(
-	1 === count( (array) ( $v150PostWork['items'] ?? array() ) ) && $v150TokTxt === ( $v150PostWork['items'][0]['s'] ?? '' )
+	in_array( $v150TokTxt, $v150PostWorkSrcs, true ) && ! in_array( $v150TokSku, $v150PostWorkSrcs, true )
+	&& in_array( $v150TokLong, $v150PostWorkSrcs, true )
 	&& 1 === (int) ( $v150PostWork['autofilled'] ?? 0 ) && 1 === $v150SkuStatus,
-	'v1.5.0 POST /work skips non-translatable SKU tokens, autofills them verbatim as status=1 and only returns translatable items'
+	'v1.5.0 POST /work autofills valid non-translatable SKU tokens as status=1 while refusing verbatim autofill that fails validateIntegrity (title>65)'
 );
 $mockDb->queue = array();
 
@@ -370,7 +392,55 @@ $v150SchedSrc = array_map( static function ( $it ) { return $it['s']; }, (array)
 evot_assert( in_array( 'Spring collection arrives soon', $v150SchedSrc, true ) && 0 === $GLOBALS['_evot_mock_get_count'] && array( 'es' ) === $v150Sched['langs'], 'v1.5.0 /work includes scheduled_prefetch posts via local render (no HTTP fetch)' );
 $v150SchedSub = Rest::postWorkSubmit( new WP_REST_Request( array( 'pkg' => $v150Sched['pkg'], 't' => $v150Translate( $v150Sched ) ) ) )->get_data();
 evot_assert( (int) $v150SchedSub['accepted'] >= 1 && 0.0 === BundleStore::getCoverage( 'es', 7721 ) && 'done' === evot_v150_queue_status( $mockDb, 7721, 'es' ), 'v1.5.0 scheduled_prefetch submit saves translations + drains queue but never writes coverage.php' );
+evot_assert( 'local_scheduled' === DomExtractor::loadSegIndexSource( 7721 ), 'v1.5.0 scheduled_prefetch tags _evot_seg_index_source as local_scheduled' );
+
+// Finding #2 regression: once scheduled post publishes, partial local_scheduled index must NEVER write coverage.php or skip full fetch.
+$GLOBALS['_evot_mock_post_objects'][7721]->post_status = 'publish';
+evot_assert( array() === DomExtractor::updateCoverageFromIndex( 7721, array( 'es' ) ) && 0.0 === BundleStore::getCoverage( 'es', 7721 ), 'v1.5.0 updateCoverageFromIndex refuses to write coverage.php from partial local_scheduled index' );
+$mockDb->queue = array(
+	array( 'id' => 77212, 'post_id' => 7721, 'lang' => 'es', 'reason' => 'publish', 'status' => 'pending', 'attempts' => 0, 'updated_at' => '2026-12-09 00:59:00' ),
+);
+$v150SchedShortId = substr( BundleStore::hash( 'Spring collection arrives soon' ), 0, 8 );
+$v150PartialPush  = Rest::postPush( new WP_REST_Request( array( 'post_id' => 7721, 'format' => 'compact', 't' => array( $v150SchedShortId => array( 'es' => 'La colección de primavera llega pronto' ) ) ) ) )->get_data();
+evot_assert( 1 === (int) $v150PartialPush['saved'] && 0.0 === BundleStore::getCoverage( 'es', 7721 ) && 'pending' === evot_v150_queue_status( $mockDb, 7721, 'es' ), 'v1.5.0 compact /push refuses to write coverage.php or mark published post done from a partial local_scheduled index' );
+
+$GLOBALS['_evot_mock_http_body'] = '<!doctype html><html><body><h1>Spring collection preview</h1><p>Spring collection arrives soon</p><p>Extra published footer segment</p></body></html>';
+$GLOBALS['_evot_mock_get_count'] = 0;
+$v150PubAfterSched = $v150Claim( array( 'lease' => '0' ) );
+$v150PubSrcs       = array_map( static function ( $it ) { return $it['s']; }, (array) ( $v150PubAfterSched['items'] ?? array() ) );
+evot_assert(
+	$GLOBALS['_evot_mock_get_count'] >= 1
+	&& 'loopback' === DomExtractor::loadSegIndexSource( 7721 )
+	&& in_array( 'Extra published footer segment', $v150PubSrcs, true ),
+	'v1.5.0 /work never reuses partial local_scheduled index after publish; performs full fetch and upgrades index source'
+);
 unset( $GLOBALS['_evot_mock_get_count'], $GLOBALS['_evot_mock_post_objects'][7721] );
+$mockDb->queue = array();
+
+// Finding #7: claim() auto-completing an already-clean published post purges cache and runs onQueueDrained().
+$v150CleanPid = 7722;
+$GLOBALS['_evot_mock_post_meta'][ $v150CleanPid ]['_evot_seg_index']        = array( BundleStore::hash( $v150Header ) => array( 'body', $v150Header ) );
+$GLOBALS['_evot_mock_post_meta'][ $v150CleanPid ]['_evot_seg_index_at']     = '2026-12-09 01:00:05';
+$GLOBALS['_evot_mock_post_meta'][ $v150CleanPid ]['_evot_seg_index_source'] = 'loopback';
+$mockDb->postsMap[ $v150CleanPid ] = array( 'post_status' => 'publish', 'post_type' => 'page', 'post_title' => 'Already Clean' );
+$mockDb->queue = array(
+	array( 'id' => 77221, 'post_id' => $v150CleanPid, 'lang' => 'es', 'reason' => 'modified', 'status' => 'pending', 'attempts' => 0, 'updated_at' => '2026-12-09 01:00:00' ),
+);
+$GLOBALS['_evot_mock_options'][ \EvolutionTranslate\Notifier::STATE_OPT ] = array( 'last_sent_hash' => 'prev-digest-hash' );
+WPSEO_Sitemaps_Cache::$calls = array();
+$v150CleanClaim = $v150Claim( array( 'lang' => 'es', 'lease' => '0' ) );
+$v150NotifyAfter = \EvolutionTranslate\Notifier::getState();
+evot_assert(
+	'done' === evot_v150_queue_status( $mockDb, $v150CleanPid, 'es' )
+	&& 100.0 === BundleStore::getCoverage( 'es', $v150CleanPid )
+	&& in_array( 'invalidate_post:' . $v150CleanPid, WPSEO_Sitemaps_Cache::$calls, true )
+	&& '' === (string) ( $v150NotifyAfter['last_sent_hash'] ?? 'x' )
+	&& 0 === (int) ( $v150CleanClaim['remaining_posts'] ?? -1 ),
+	'v1.5.0 /work auto-completing a clean post updates coverage, purges post cache, marks queue done, and triggers onQueueDrained()'
+);
+// Finding #6: activeLeasedPairs invalidates options object cache before reading lease records.
+$v150WpSrc = (string) file_get_contents( EVOT_DIR . 'includes/WorkPackages.php' );
+evot_assert( 3 <= substr_count( $v150WpSrc, "wp_cache_delete(" ), 'v1.5.0 WorkPackages invalidates options object cache in loadIndex, loadRecord, and activeLeasedPairs' );
 
 // Routes & Admin (C4 inputs + /work takeover prompt).
 $v150RestSrc  = (string) file_get_contents( EVOT_DIR . 'includes/Rest.php' );

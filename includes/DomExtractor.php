@@ -616,7 +616,7 @@ final class DomExtractor {
 			? ! empty( $options['store_index'] )
 			: in_array( $fetchSource, array( 'loopback', 'public' ), true );
 		if ( $storeIndex && $effectiveFetchOk && $post_id > 0 ) {
-			self::storeSegIndex( $post_id, $segments );
+			self::storeSegIndex( $post_id, $segments, $fetchSource );
 		}
 
 		$langStatus = array();
@@ -743,13 +743,14 @@ final class DomExtractor {
 	}
 
 	/**
-	 * Persist `_evot_seg_index` (+ `_evot_seg_index_at` freshness stamp) only when the index actually changed.
+	 * Persist `_evot_seg_index` (+ `_evot_seg_index_at` freshness stamp and `_evot_seg_index_source`) only when changed.
 	 *
 	 * @param int                               $post_id  Post ID (> 0).
 	 * @param array<string,array<string,mixed>> $segments Extracted segments.
+	 * @param string                            $source   Fetch source (`loopback`, `public`, `raw_html`, `local_scheduled`, etc.).
 	 * @return bool True when meta was (re)written.
 	 */
-	public static function storeSegIndex( int $post_id, array $segments ): bool {
+	public static function storeSegIndex( int $post_id, array $segments, string $source = '' ): bool {
 		if ( $post_id <= 0 || ! function_exists( 'update_post_meta' ) ) {
 			return false;
 		}
@@ -759,13 +760,37 @@ final class DomExtractor {
 		}
 		$now = function_exists( 'current_time' ) ? (string) current_time( 'mysql' ) : gmdate( 'Y-m-d H:i:s' );
 		$old = function_exists( 'get_post_meta' ) ? get_post_meta( $post_id, '_evot_seg_index', true ) : '';
-		// Always refresh the freshness stamp (cheap scalar) so `/work` knows the index reflects the latest render.
+		// Always refresh the freshness stamp and source (cheap scalars) so `/work` knows the index reflects the latest render.
 		update_post_meta( $post_id, '_evot_seg_index_at', $now );
+		if ( '' !== $source ) {
+			update_post_meta( $post_id, '_evot_seg_index_source', $source );
+		}
 		if ( is_array( $old ) && $old === $index ) {
 			return false;
 		}
 		update_post_meta( $post_id, '_evot_seg_index', $index );
 		return true;
+	}
+
+	/**
+	 * Load the stored segment index source (`loopback` | `public` | `raw_html` | `local_scheduled` | `local_fallback` | '').
+	 */
+	public static function loadSegIndexSource( int $post_id ): string {
+		if ( 0 === $post_id ) {
+			$post_id = (int) get_option( 'page_on_front', 0 );
+		}
+		if ( $post_id <= 0 || ! function_exists( 'get_post_meta' ) ) {
+			return '';
+		}
+		return (string) get_post_meta( $post_id, '_evot_seg_index_source', true );
+	}
+
+	/**
+	 * Whether a segment index source represents partial/local HTML that MUST NOT be used to write `coverage.php`
+	 * or satisfy full-page checks for published posts.
+	 */
+	public static function isPartialIndexSource( string $source ): bool {
+		return in_array( $source, array( 'local_scheduled', 'local_fallback' ), true );
 	}
 
 	/**
@@ -855,7 +880,7 @@ final class DomExtractor {
 		if ( 0 === $post_id ) {
 			$post_id = (int) get_option( 'page_on_front', 0 );
 		}
-		if ( $post_id <= 0 ) {
+		if ( $post_id <= 0 || self::isPartialIndexSource( self::loadSegIndexSource( $post_id ) ) ) {
 			return $out;
 		}
 		foreach ( $langs as $lang ) {

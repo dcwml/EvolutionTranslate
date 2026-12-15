@@ -112,9 +112,10 @@ final class WorkPackages {
 		$chars      = 0;
 		$failed     = array();
 		$postMeta   = array();
-		$more       = false;
-		$skipLeased = 0;
-		$full       = false;
+		$more        = false;
+		$skipLeased  = 0;
+		$full        = false;
+		$drainedAny  = false;
 		foreach ( $work as $pid => $w ) {
 			if ( $full ) {
 				$more = true;
@@ -135,12 +136,15 @@ final class WorkPackages {
 			$cleanLangs = array();
 			foreach ( $w['langs'] as $lc ) {
 				if ( $scan['total'] > 0 && empty( $scan['dirty'][ $lc ] ) ) {
-					QueueWorker::markPostLangDone( (int) $pid, (string) $lc );
+					if ( QueueWorker::markPostLangDone( (int) $pid, (string) $lc ) > 0 ) {
+						$drainedAny = true;
+					}
 					$cleanLangs[] = $lc;
 				}
 			}
 			if ( ! empty( $cleanLangs ) && empty( $scan['scheduled'] ) ) {
 				DomExtractor::updateCoverageFromIndex( (int) $pid, $cleanLangs );
+				CacheBridge::purgePost( (int) $pid, $cleanLangs );
 			}
 			$postMeta[ (int) $pid ] = array( 'sch' => ! empty( $scan['scheduled'] ) );
 			foreach ( $w['langs'] as $lc ) {
@@ -210,10 +214,13 @@ final class WorkPackages {
 		$fills = array();
 		foreach ( $cand as $h => $c ) {
 			if ( Glossary::isNonTranslatableToken( $c['s'] ) ) {
-				foreach ( array_keys( $c['l'] ) as $lc ) {
-					$fills[] = self::entry( $h, $c, (string) $lc, $c['s'], 1 );
+				$vChk = Glossary::validateIntegrity( $c['s'], $c['s'], $c['c'] );
+				if ( ! empty( $vChk['valid'] ) ) {
+					foreach ( array_keys( $c['l'] ) as $lc ) {
+						$fills[] = self::entry( $h, $c, (string) $lc, $c['s'], 1 );
+					}
+					unset( $cand[ $h ] );
 				}
-				unset( $cand[ $h ] );
 			}
 		}
 		if ( ! empty( $cand ) && class_exists( __NAMESPACE__ . '\\TranslationMemory' ) && method_exists( __NAMESPACE__ . '\\TranslationMemory', 'autofillMulti' ) ) {
@@ -275,7 +282,18 @@ final class WorkPackages {
 		}
 		$autofilled = count( $fills );
 		if ( ! empty( $fills ) ) {
-			self::commit( $fills, $postMeta, true, false );
+			$fillRes = self::commit( $fills, $postMeta, true, false );
+			if ( (int) ( $fillRes['saved'] ?? 0 ) > 0 ) {
+				$drainedAny = false;
+			}
+		}
+		if ( $drainedAny && 0 === QueueWorker::countPendingPosts( true ) ) {
+			if ( class_exists( __NAMESPACE__ . '\\Notifier' ) ) {
+				Notifier::onQueueDrained();
+			}
+			if ( class_exists( __NAMESPACE__ . '\\UpgradeAuditor' ) ) {
+				UpgradeAuditor::markAutoRepairedIfClean();
+			}
 		}
 
 		// 4) Lock, re-check active leases (parallel claimers), assign short ids and persist the package record.
@@ -595,6 +613,7 @@ final class WorkPackages {
 		$resId   = ( 0 === $postId && $frontId > 0 ) ? $frontId : max( 0, $postId );
 		$t       = isset( $data['t'] ) && is_array( $data['t'] ) ? $data['t'] : array();
 		$status  = isset( $data['status'] ) ? max( 1, min( 2, (int) $data['status'] ) ) : 2;
+		$force   = ! isset( $data['force_overwrite'] ) || self::bool( $data['force_overwrite'], true );
 		if ( empty( $t ) ) {
 			return array(
 				'status' => 400,
@@ -662,7 +681,7 @@ final class WorkPackages {
 		$postMeta = array( $resId => array( 'sch' => ( $resId > 0 && function_exists( 'get_post_status' ) && 'future' === get_post_status( $resId ) ) ) );
 		$res      = empty( $entries )
 			? array( 'saved' => 0, 'coverage' => array(), 'completed' => array(), 'purged_urls' => array() )
-			: self::commit( $entries, $postMeta, true );
+			: self::commit( $entries, $postMeta, true, $force );
 
 		$body = array(
 			'ok'       => ! empty( $entries ) || empty( $rejected ),
@@ -752,21 +771,24 @@ final class WorkPackages {
 				}
 				continue;
 			}
-			$sched = isset( $postMeta[ $pid ]['sch'] )
+			$sched      = isset( $postMeta[ $pid ]['sch'] )
 				? (bool) $postMeta[ $pid ]['sch']
 				: ( function_exists( 'get_post_status' ) && 'future' === get_post_status( $pid ) );
+			$partialIdx = DomExtractor::isPartialIndexSource( DomExtractor::loadSegIndexSource( $pid ) );
 			foreach ( array_keys( $lcSet ) as $lc ) {
 				$cov = DomExtractor::coverageFromIndex( $pid, (string) $lc );
 				if ( null === $cov ) {
 					continue;
 				}
-				if ( ! $sched ) {
+				if ( ! $sched && ! $partialIdx ) {
 					BundleStore::updateCoverage( (string) $lc, $pid, (float) $cov['pct'] );
 				}
-				$coverage[ $pid ][ $lc ] = (float) $cov['pct'];
-				if ( $cov['total'] > 0 && 0 === (int) $cov['dirty'] ) {
-					QueueWorker::markPostLangDone( $pid, (string) $lc );
-					$completed[ $pid ][] = (string) $lc;
+				if ( $sched || ! $partialIdx ) {
+					$coverage[ $pid ][ $lc ] = (float) $cov['pct'];
+					if ( $cov['total'] > 0 && 0 === (int) $cov['dirty'] ) {
+						QueueWorker::markPostLangDone( $pid, (string) $lc );
+						$completed[ $pid ][] = (string) $lc;
+					}
 				}
 			}
 			if ( ! $sched ) {
@@ -886,8 +908,9 @@ final class WorkPackages {
 		$langs   = (array) $w['langs'];
 
 		if ( empty( $w['explicit'] ) && ! $isSched && '' !== (string) ( $w['updated'] ?? '' ) && function_exists( 'get_post_meta' ) ) {
-			$at = (string) get_post_meta( $pid, '_evot_seg_index_at', true );
-			if ( '' !== $at && strcmp( $at, (string) $w['updated'] ) > 0 ) {
+			$at     = (string) get_post_meta( $pid, '_evot_seg_index_at', true );
+			$idxSrc = DomExtractor::loadSegIndexSource( $pid );
+			if ( '' !== $at && strcmp( $at, (string) $w['updated'] ) > 0 && ! DomExtractor::isPartialIndexSource( $idxSrc ) ) {
 				$d = DomExtractor::dirtyFromIndex( $pid, $langs );
 				if ( null !== $d && $d['total'] > 0 ) {
 					return array(
@@ -977,7 +1000,7 @@ final class WorkPackages {
 	 * @return string '' when accepted, else comma-separated reasons.
 	 */
 	private static function rejectReason( string $source, $text, string $ctx ): string {
-		if ( ! is_scalar( $text ) ) {
+		if ( ! is_string( $text ) ) {
 			return 'expected_string';
 		}
 		$text = trim( (string) $text );
@@ -1013,6 +1036,9 @@ final class WorkPackages {
 			}
 			if ( (int) ( $meta['exp'] ?? 0 ) <= $now ) {
 				continue;
+			}
+			if ( function_exists( 'wp_cache_delete' ) ) {
+				wp_cache_delete( self::LEASE_PREFIX . $pkg, 'options' );
 			}
 			$rec = get_option( self::LEASE_PREFIX . $pkg, null );
 			if ( ! is_array( $rec ) ) {
@@ -1093,9 +1119,16 @@ final class WorkPackages {
 
 	private static function newPackageId(): string {
 		try {
-			return bin2hex( random_bytes( 6 ) );
+			return bin2hex( random_bytes( 16 ) );
 		} catch ( \Throwable $e ) {
-			return substr( sha1( uniqid( '', true ) . (string) mt_rand() ), 0, 12 );
+			if ( function_exists( 'openssl_random_pseudo_bytes' ) ) {
+				$bytes = @openssl_random_pseudo_bytes( 16 );
+				if ( is_string( $bytes ) && 16 === strlen( $bytes ) ) {
+					return bin2hex( $bytes );
+				}
+			}
+			$entropy = uniqid( '', true ) . '|' . microtime( true ) . '|' . ( function_exists( 'getmypid' ) ? (string) getmypid() : '' ) . '|' . (string) ( $_SERVER['REMOTE_ADDR'] ?? '' ) . '|' . (string) ( $_SERVER['REQUEST_TIME_FLOAT'] ?? '' );
+			return substr( hash( 'sha256', $entropy ), 0, 32 );
 		}
 	}
 
