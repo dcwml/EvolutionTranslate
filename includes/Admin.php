@@ -210,7 +210,9 @@ final class Admin {
 				if ( ! current_user_can( 'manage_options' ) || ! is_object( $wp_admin_bar ) ) {
 					return;
 				}
-				$pendingPosts = QueueWorker::countPendingPosts();
+				$pendingPosts = method_exists( QueueWorker::class, 'countPublishedPendingPosts' )
+					? QueueWorker::countPublishedPendingPosts()
+					: QueueWorker::countPendingPosts();
 				$auditSum     = class_exists( __NAMESPACE__ . '\\UpgradeAuditor' ) ? UpgradeAuditor::getSummary() : array();
 				$auditIssues  = ! empty( $auditSum['has_issues'] );
 				$url          = admin_url( 'admin.php?page=' . self::MENU_SLUG );
@@ -1315,7 +1317,7 @@ final class Admin {
 											<input type="password" name="<?php echo esc_attr( Options::OPT ); ?>[llm_api_key]" id="evotLlmApiKeyInput" value="<?php echo ! empty( $opts['llm_api_key'] ) ? 'sk-••••••••••••••••' : ''; ?>" placeholder="sk-... / AQ..." class="evos-input evos-mono" autocomplete="new-password" />
 										</div>
 										<div class="evos-field">
-											<label class="evos-lbl">每次 Cron 推进篇数</label>
+											<label class="evos-lbl">单步兼容限行 (旧版 CLI · Cron/连续推进用下方流水线篇数)</label>
 											<input type="number" min="1" max="10" name="<?php echo esc_attr( Options::OPT ); ?>[queue_batch_size]" value="<?php echo (int) $opts['queue_batch_size']; ?>" class="evos-input evos-mono" />
 										</div>
 										<div class="evos-field">

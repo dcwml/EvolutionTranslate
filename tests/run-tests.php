@@ -2005,7 +2005,7 @@ evot_assert( 400 === $emptyPrevRest->get_status() && false === $emptyPrevRest->g
 $adminSrcV120 = (string) file_get_contents( EVOT_DIR . 'includes/Admin.php' );
 $jsSrcV120    = (string) file_get_contents( EVOT_DIR . 'includes/Assets/admin.js' );
 evot_assert( false !== strpos( $adminSrcV120, 'data-preset="custom"' ), 'P1-6 Admin Tab 5 includes custom OpenAI-compatible endpoint preset button' );
-evot_assert( false !== strpos( $jsSrcV120, "{ limit: 1 }" ) && false !== strpos( $jsSrcV120, "pIn.value = 'custom'" ), 'P1-4 & P1-6 admin.js uses limit:1 loop and auto-switches preset to custom on non-official URL' );
+evot_assert( false === strpos( $jsSrcV120, '{ limit: 1 }' ) && false !== strpos( $jsSrcV120, "api('/queue/run', 'POST', {})" ) && false !== strpos( $jsSrcV120, "pIn.value = 'custom'" ), 'P1-4 & P1-6 admin.js uses concurrent /queue/run without hardcoded limit:1 and auto-switches preset to custom on non-official URL' );
 evot_assert( 0 === strpos( $jsSrcV120, '/* EvolutionTranslate v' . EVOT_VERSION ), 'admin.js header matches EVOT_VERSION (' . EVOT_VERSION . ')' );
 
 // =========================================================================
@@ -3559,6 +3559,7 @@ unset( $GLOBALS['_evot_mock_post_meta'][42]['_yoast_wpseo_meta-robots-noindex'] 
 require __DIR__ . '/v150-memory.php';
 require __DIR__ . '/v150-api.php';
 require __DIR__ . '/v150-engine.php';
+require __DIR__ . '/v151-api.php';
 // Clean temporary test directory.
 $it = new RecursiveIteratorIterator(
 	new RecursiveDirectoryIterator( WP_CONTENT_DIR, RecursiveDirectoryIterator::SKIP_DOTS ),
