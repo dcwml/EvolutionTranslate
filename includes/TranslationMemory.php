@@ -355,15 +355,31 @@ final class TranslationMemory {
 			foreach ( $keys as $k ) {
 				$alts[] = preg_quote( (string) $k, '/' );
 			}
-			$re     = '/' . self::boundaryOpen() . '(?:' . implode( '|', $alts ) . ')' . self::boundaryClose() . '/u';
-			$result = preg_replace_callback(
-				$re,
-				static function ( array $m ) use ( $changed ): string {
-					return (string) $changed[ $m[0] ];
-				},
-				$donorDst
-			);
-			if ( ! is_string( $result ) || '' === trim( $result ) ) {
+			$parts = preg_split( self::PROTECT_RE, $donorDst, -1, PREG_SPLIT_DELIM_CAPTURE );
+			if ( ! is_array( $parts ) ) {
+				return null;
+			}
+			$re      = '/' . self::boundaryOpen() . '(?:' . implode( '|', $alts ) . ')' . self::boundaryClose() . '/u';
+			$rebuilt = '';
+			foreach ( $parts as $i => $part ) {
+				if ( 1 === $i % 2 || '' === $part ) {
+					$rebuilt .= $part;
+					continue;
+				}
+				$rep = preg_replace_callback(
+					$re,
+					static function ( array $m ) use ( $changed ): string {
+						return (string) $changed[ $m[0] ];
+					},
+					$part
+				);
+				if ( ! is_string( $rep ) ) {
+					return null;
+				}
+				$rebuilt .= $rep;
+			}
+			$result = $rebuilt;
+			if ( '' === trim( $result ) ) {
 				return null;
 			}
 		}
@@ -373,29 +389,43 @@ final class TranslationMemory {
 	}
 
 	/**
-	 * Count boundary-aware occurrences of a token (no match inside `2020` for `20`, nor inside `1.5` for `1`).
+	 * Count boundary-aware occurrences of a token strictly outside protected inline/JS placeholder spans
+	 * (no match inside `2020` for `20`, `1.5` for `1`, `10-20`, `2025/2026`, `v1:a`, `A_1`, `<b1>`, or `{v1}`).
 	 */
 	public static function countToken( string $haystack, string $token ): int {
-		if ( '' === $token ) {
+		if ( '' === $token || '' === $haystack ) {
 			return 0;
 		}
-		$re = '/' . self::boundaryOpen() . preg_quote( $token, '/' ) . self::boundaryClose() . '/u';
-		$n  = preg_match_all( $re, $haystack );
-		return false === $n ? 0 : (int) $n;
+		$parts = preg_split( self::PROTECT_RE, $haystack, -1, PREG_SPLIT_DELIM_CAPTURE );
+		if ( ! is_array( $parts ) ) {
+			return 0;
+		}
+		$re    = '/' . self::boundaryOpen() . preg_quote( $token, '/' ) . self::boundaryClose() . '/u';
+		$total = 0;
+		foreach ( $parts as $i => $part ) {
+			if ( 1 === $i % 2 || '' === $part ) {
+				continue;
+			}
+			$n = preg_match_all( $re, $part );
+			if ( false !== $n ) {
+				$total += (int) $n;
+			}
+		}
+		return $total;
 	}
 
 	/**
-	 * Left token boundary (ASCII alnum based so CJK neighbours such as `20年` still match).
+	 * Left token boundary (ASCII alnum + compound separators blocked; CJK neighbours such as `20年` still match).
 	 */
 	private static function boundaryOpen(): string {
-		return '(?<![A-Za-z0-9])(?<![0-9][.,])';
+		return '(?<![A-Za-z0-9_\-\/:.])(?<![A-Za-z0-9_],)';
 	}
 
 	/**
-	 * Right token boundary.
+	 * Right token boundary (blocks compound separators like `10-20`, `2025/2026`, `v1:a`, `A_1`, `1.5` while keeping sentence-end `.` / `,` / `: `).
 	 */
 	private static function boundaryClose(): string {
-		return '(?![A-Za-z0-9])(?![.,][0-9])';
+		return '(?![A-Za-z0-9_\-\/])(?![.,:][\p{L}\p{N}_])';
 	}
 
 	/**
@@ -508,7 +538,12 @@ final class TranslationMemory {
 	}
 
 	/**
-	 * Fetch donor rows for skeleton hashes (indexed `(lang, skel_hash)` join, chunked IN lists, LIMITed).
+	 * Fetch donor rows for skeleton hashes (indexed `(lang, skel_hash)` join, chunked IN lists, starvation-free).
+	 *
+	 * Runs a fast batched `IN (...) LIMIT` query first; if the batch hits `LIMIT` (meaning one or more high-frequency
+	 * skeletons may have starved low-frequency skeletons in the same chunk), peels saturated skeletons and re-queries
+	 * remaining ones (falling back to bounded per-skeleton `LIMIT` seeks after 4 peel rounds). Uses pure indexed SQL
+	 * compatible with MySQL 5.7/8.0 and MariaDB 10.3+ (no window functions, no full table scans).
 	 *
 	 * @param string            $lang       Target language.
 	 * @param array<int,string> $skelHashes Skeleton hashes.
@@ -520,32 +555,85 @@ final class TranslationMemory {
 		if ( ! is_object( $wpdb ) || empty( $skelHashes ) ) {
 			return $out;
 		}
-		$tmTbl  = self::table();
-		$segTbl = $wpdb->prefix . 'evot_segments';
-		foreach ( array_chunk( $skelHashes, self::SKEL_CHUNK ) as $chunk ) {
-			$ph    = implode( ',', array_fill( 0, count( $chunk ), '%s' ) );
-			$limit = min( self::MAX_DONOR_ROWS, count( $chunk ) * self::DONORS_PER_SKEL );
-			$sql   = $wpdb->prepare(
-				"SELECT s.id, s.seg_hash, s.source_text, s.translated_text, s.status, s.ctx, t.skel_hash FROM {$tmTbl} t INNER JOIN {$segTbl} s ON s.lang = t.lang AND s.seg_hash = t.seg_hash WHERE t.lang = %s AND t.skel_hash IN ({$ph}) AND s.status >= 1 AND s.translated_text <> '' ORDER BY s.status DESC, s.id DESC LIMIT %d", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-				array_merge( array( $lang ), $chunk, array( $limit ) )
-			);
-			$rows = $wpdb->get_results( $sql, ARRAY_A );
-			if ( ! is_array( $rows ) ) {
-				continue;
+		$uniqueMap = array();
+		foreach ( $skelHashes as $sk ) {
+			if ( is_string( $sk ) && '' !== $sk ) {
+				$uniqueMap[ $sk ] = true;
 			}
+		}
+		$unique = array_keys( $uniqueMap );
+		if ( empty( $unique ) ) {
+			return $out;
+		}
+		$tmTbl   = self::table();
+		$segTbl  = $wpdb->prefix . 'evot_segments';
+		$seenSeg = array();
+		$append  = static function ( array $rows ) use ( &$out, &$seenSeg ): array {
+			$counts = array();
 			foreach ( $rows as $r ) {
 				$sk = (string) ( $r['skel_hash'] ?? '' );
 				if ( '' === $sk ) {
 					continue;
 				}
+				$counts[ $sk ] = ( $counts[ $sk ] ?? 0 ) + 1;
+				$sh            = (string) ( $r['seg_hash'] ?? '' );
+				if ( '' !== $sh && isset( $seenSeg[ $sk ][ $sh ] ) ) {
+					continue;
+				}
+				if ( '' !== $sh ) {
+					$seenSeg[ $sk ][ $sh ] = true;
+				}
 				$out[ $sk ][] = array(
 					'id'         => (int) ( $r['id'] ?? 0 ),
-					'seg_hash'   => (string) ( $r['seg_hash'] ?? '' ),
+					'seg_hash'   => $sh,
 					'source'     => (string) ( $r['source_text'] ?? '' ),
 					'translated' => (string) ( $r['translated_text'] ?? '' ),
 					'status'     => (int) ( $r['status'] ?? 1 ),
 					'ctx'        => (string) ( $r['ctx'] ?? 'body' ),
 				);
+			}
+			return $counts;
+		};
+		$queryBatch = static function ( array $skels, int $limit ) use ( $wpdb, $tmTbl, $segTbl, $lang ): array {
+			$ph  = implode( ',', array_fill( 0, count( $skels ), '%s' ) );
+			$sql = $wpdb->prepare(
+				"SELECT s.id, s.seg_hash, s.source_text, s.translated_text, s.status, s.ctx, t.skel_hash FROM {$tmTbl} t INNER JOIN {$segTbl} s ON s.lang = t.lang AND s.seg_hash = t.seg_hash WHERE t.lang = %s AND t.skel_hash IN ({$ph}) AND s.status >= 1 AND s.translated_text <> '' ORDER BY s.status DESC, s.id DESC LIMIT %d", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				array_merge( array( $lang ), $skels, array( $limit ) )
+			);
+			$rows = $wpdb->get_results( $sql, ARRAY_A );
+			return is_array( $rows ) ? $rows : array();
+		};
+
+		foreach ( array_chunk( $unique, self::SKEL_CHUNK ) as $chunk ) {
+			$pending = $chunk;
+			$rounds  = 0;
+			while ( ! empty( $pending ) ) {
+				$limit = min( self::MAX_DONOR_ROWS, count( $pending ) * self::DONORS_PER_SKEL );
+				$rows  = $queryBatch( $pending, $limit );
+				$cnts  = $append( $rows );
+				if ( count( $rows ) < $limit ) {
+					// Strictly below LIMIT: every matching donor for every skeleton in $pending was returned.
+					break;
+				}
+				// Batch was truncated by LIMIT: peel skeletons already saturated (>= DONORS_PER_SKEL) and re-query the rest.
+				$next = array();
+				foreach ( $pending as $sk ) {
+					if ( ( $cnts[ $sk ] ?? 0 ) < self::DONORS_PER_SKEL ) {
+						$next[] = $sk;
+					}
+				}
+				if ( empty( $next ) ) {
+					break;
+				}
+				++$rounds;
+				// If peeling made no progress or exceeded 4 rounds, finish remaining skeletons with bounded per-skeleton seeks.
+				if ( count( $next ) >= count( $pending ) || $rounds >= 4 ) {
+					foreach ( $next as $sk ) {
+						$append( $queryBatch( array( $sk ), self::DONORS_PER_SKEL ) );
+					}
+					break;
+				}
+				$pending = $next;
 			}
 		}
 		return $out;
@@ -649,7 +737,8 @@ final class TranslationMemory {
 	}
 
 	/**
-	 * Lower-cased word set of a text (letters/digits runs; inline placeholders ignored).
+	 * Lower-cased feature set of a text (word runs for spaced scripts + character bigrams for CJK spans;
+	 * inline/JS placeholders ignored).
 	 *
 	 * @return array<string,bool>
 	 */
@@ -659,7 +748,28 @@ final class TranslationMemory {
 		$parts = preg_split( '/[^\p{L}\p{N}]+/u', $t, -1, PREG_SPLIT_NO_EMPTY );
 		$set   = array();
 		foreach ( (array) $parts as $p ) {
-			$set[ (string) $p ] = true;
+			$p = (string) $p;
+			if ( 1 !== preg_match( '/[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]/u', $p ) ) {
+				$set[ $p ] = true;
+				continue;
+			}
+			$spans = preg_split( '/([\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]+)/u', $p, -1, PREG_SPLIT_DELIM_CAPTURE | PREG_SPLIT_NO_EMPTY );
+			foreach ( (array) $spans as $sp ) {
+				$sp = (string) $sp;
+				if ( 1 !== preg_match( '/^[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]+$/u', $sp ) ) {
+					$set[ $sp ] = true;
+					continue;
+				}
+				$chars = preg_split( '//u', $sp, -1, PREG_SPLIT_NO_EMPTY );
+				$len   = is_array( $chars ) ? count( $chars ) : 0;
+				if ( 1 === $len ) {
+					$set[ $chars[0] ] = true;
+				} elseif ( $len >= 2 ) {
+					for ( $i = 0; $i < $len - 1; ++$i ) {
+						$set[ $chars[ $i ] . $chars[ $i + 1 ] ] = true;
+					}
+				}
+			}
 		}
 		return $set;
 	}

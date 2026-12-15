@@ -516,7 +516,7 @@ final class BundleStore {
 	 *
 	 * Status levels:
 	 *   1 = AI semantic translation
-	 *   2 = Human / Antigravity verified lock (will NEVER be overwritten by status=1 unless $forceOverwriteLocked=true)
+	 *   2 = Human / Antigravity verified lock (NEVER overwritten when $forceOverwriteLocked=false, regardless of incoming status)
 	 *
 	 * @param string                         $lang                 Target language code.
 	 * @param array<int,array<string,mixed>> $items                List of `['source' => ..., 'translated' => ..., 'ctx' => 'body', 'seg_hash' => optional, 'status' => optional]`.
@@ -562,7 +562,7 @@ final class BundleStore {
 			if ( '' === $src ) {
 				$src = '[hash:' . $hash . ']';
 			}
-			if ( ! $forceOverwriteLocked && $rowStat < 2 ) {
+			if ( ! $forceOverwriteLocked ) {
 				$checkHashes[ $hash ] = true;
 			}
 			$prepared[] = array(
@@ -588,12 +588,12 @@ final class BundleStore {
 		foreach ( $prepared as $row ) {
 			$hash    = $row['hash'];
 			$rowStat = $row['status'];
-			if ( ! $forceOverwriteLocked && $rowStat < 2 && isset( $lockedSet[ $hash ] ) ) {
+			if ( ! $forceOverwriteLocked && isset( $lockedSet[ $hash ] ) ) {
 				++$locked;
 				continue;
 			}
 
-			if ( $forceOverwriteLocked || $rowStat >= 2 ) {
+			if ( $forceOverwriteLocked ) {
 				$sql = "INSERT INTO {$segTbl} (lang, seg_hash, post_id, ctx, source_text, translated_text, status, updated_at) "
 					. 'VALUES (%s, %s, %d, %s, %s, %s, %d, %s) '
 					. 'ON DUPLICATE KEY UPDATE '
@@ -845,6 +845,7 @@ final class BundleStore {
 		$segTbl   = $wpdb->prefix . 'evot_segments';
 		$qTbl     = $wpdb->prefix . 'evot_queue';
 		$mediaTbl = $wpdb->prefix . 'evot_media_map';
+		$tmTbl    = $wpdb->prefix . 'evot_tm';
 		$targets  = Options::targetLangs();
 		$gate     = (int) Options::get( 'indexation_gate_pct', 95 );
 
@@ -912,16 +913,33 @@ final class BundleStore {
 
 		$mediaCount = (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$mediaTbl}" );
 
+		// v1.5.1: count indexed TM skeleton rows (fail-open to 0 if evot_tm table is missing).
+		$tmCount = 0;
+		$prevSup = method_exists( $wpdb, 'suppress_errors' ) ? $wpdb->suppress_errors( true ) : null;
+		try {
+			$tmRaw = $wpdb->get_var( "SELECT COUNT(*) FROM {$tmTbl}" );
+			if ( is_numeric( $tmRaw ) ) {
+				$tmCount = max( 0, (int) $tmRaw );
+			}
+		} catch ( \Throwable $e ) {
+			$tmCount = 0;
+		} finally {
+			if ( null !== $prevSup && method_exists( $wpdb, 'suppress_errors' ) ) {
+				$wpdb->suppress_errors( (bool) $prevSup );
+			}
+		}
+
 		// Calculate exact physical table size in bytes (if information_schema available, e.g. MariaDB/MySQL).
 		$dbBytes = 0;
 		if ( defined( 'DB_NAME' ) && '' !== DB_NAME ) {
 			$sz = $wpdb->get_var(
 				$wpdb->prepare(
-					'SELECT SUM(data_length + index_length) FROM information_schema.TABLES WHERE table_schema = %s AND table_name IN (%s, %s, %s)',
+					'SELECT SUM(data_length + index_length) FROM information_schema.TABLES WHERE table_schema = %s AND table_name IN (%s, %s, %s, %s)',
 					DB_NAME,
 					$segTbl,
 					$qTbl,
-					$mediaTbl
+					$mediaTbl,
+					$tmTbl
 				)
 			);
 			if ( null !== $sz ) {
@@ -947,6 +965,7 @@ final class BundleStore {
 			'languages'       => $byLang,
 			'queue'           => $qStats,
 			'media_overrides' => $mediaCount,
+			'tm_indexed'      => $tmCount,
 			'snapshot_files'  => $snapFiles,
 			'snapshot_bytes'  => $snapBytes,
 			'db_bytes'        => $dbBytes,

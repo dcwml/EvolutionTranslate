@@ -398,6 +398,39 @@ final class Glossary {
 			}
 		}
 
+		// 2b. JS/template `{placeholder}` tokens (e.g. `{count}`, `{v1}`): exact case-sensitive multiplicity must match.
+		$phPattern   = '/\{[a-zA-Z_][a-zA-Z0-9_]*\}/';
+		$srcPhCounts = array();
+		if ( preg_match_all( $phPattern, $srcTrim, $sphm ) ) {
+			foreach ( $sphm[0] as $ph ) {
+				$srcPhCounts[ $ph ] = ( $srcPhCounts[ $ph ] ?? 0 ) + 1;
+			}
+		}
+		if ( ! empty( $srcPhCounts ) || 'js_ui' === $ctx ) {
+			$dstPhCounts = array();
+			if ( preg_match_all( $phPattern, $dstTrim, $dphm ) ) {
+				foreach ( $dphm[0] as $ph ) {
+					$dstPhCounts[ $ph ] = ( $dstPhCounts[ $ph ] ?? 0 ) + 1;
+				}
+			}
+			foreach ( $srcPhCounts as $ph => $expCnt ) {
+				$gotCnt = $dstPhCounts[ $ph ] ?? 0;
+				if ( $gotCnt < $expCnt ) {
+					$missingTags[] = $ph;
+					$reasons[]     = 'missing_placeholder:' . $ph;
+				} elseif ( $gotCnt > $expCnt ) {
+					$missingTags[] = $ph;
+					$reasons[]     = 'duplicate_placeholder:' . $ph;
+				}
+			}
+			foreach ( $dstPhCounts as $ph => $gotCnt ) {
+				if ( ! isset( $srcPhCounts[ $ph ] ) ) {
+					$missingTags[] = $ph;
+					$reasons[]     = 'unexpected_placeholder:' . $ph;
+				}
+			}
+		}
+
 		// 3. Protected brand & entity terms present in source must survive in translation.
 		foreach ( self::protectedTerms() as $pt ) {
 			if ( mb_strlen( $pt, 'UTF-8' ) < 2 ) {
