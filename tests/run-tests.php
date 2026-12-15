@@ -3561,6 +3561,7 @@ require __DIR__ . '/v150-api.php';
 require __DIR__ . '/v150-engine.php';
 require __DIR__ . '/v151-mem.php';
 require __DIR__ . '/v151-api.php';
+require __DIR__ . '/v151-eng.php';
 // Clean temporary test directory.
 $it = new RecursiveIteratorIterator(
 	new RecursiveDirectoryIterator( WP_CONTENT_DIR, RecursiveDirectoryIterator::SKIP_DOTS ),

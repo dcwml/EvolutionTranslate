@@ -318,22 +318,59 @@ final class LlmClient {
 	}
 
 	/**
-	 * Split segments into page-ordered chunks by source-character budget instead of a fixed count (v1.5.0).
-	 * Multi-language requests shrink the budget so completion size stays far below provider output limits.
+	 * Resolve provider/model maximum output token cap (8192 for `anthropic` and `deepseek-chat`, 16384 for others).
 	 *
-	 * @param array<int,array<string,mixed>> $items    Segments (`source` key required).
-	 * @param int                            $nLangs   Number of target languages returned per request.
-	 * @param int                            $maxChars Optional explicit source-character budget (0 = auto).
-	 * @param int                            $maxSegs  Maximum segments per chunk.
+	 * @param array<string,mixed> $overrides Optional runtime overrides.
+	 */
+	public static function maxOutputTokens( array $overrides = array() ): int {
+		$preset = (string) ( $overrides['llm_preset'] ?? Options::get( 'llm_preset', 'deepseek' ) );
+		$model  = trim( (string) ( $overrides['llm_model'] ?? Options::get( 'llm_model', 'deepseek-flash' ) ) );
+		if ( 'anthropic' === $preset ) {
+			return 8192;
+		}
+		if ( 'gemini' === $preset ) {
+			return 16384;
+		}
+		$effModel       = '' !== $model ? $model : ( 'openai' === $preset ? 'gpt-5-mini' : 'deepseek-flash' );
+		$isDeepSeekChat = ( false !== stripos( $effModel, 'deepseek-chat' ) && false === stripos( $effModel, 'flash' ) && false === stripos( $effModel, 'reasoner' ) );
+		return $isDeepSeekChat ? 8192 : 16384;
+	}
+
+	/**
+	 * Split segments into page-ordered chunks by source-character and segment-count budgets (v1.5.0+, scaled in v1.5.1).
+	 * Multi-language requests scale BOTH character and segment budgets inversely with `$nLangs` and apply a tighter
+	 * ceiling for 8192-max-output providers (`deepseek-chat`, `anthropic`) so 6+ target languages don't truncate JSON.
+	 *
+	 * @param array<int,array<string,mixed>> $items     Segments (`source` key required).
+	 * @param int                            $nLangs    Number of target languages returned per request.
+	 * @param int                            $maxChars  Optional explicit source-character budget (0 = auto).
+	 * @param int                            $maxSegs   Maximum segments per chunk.
+	 * @param array<string,mixed>            $overrides Optional runtime provider/model overrides.
 	 * @return array<int,array<int,array<string,mixed>>>
 	 */
-	public static function chunkItems( array $items, int $nLangs = 1, int $maxChars = 0, int $maxSegs = 40 ): array {
-		$nLangs  = max( 1, $nLangs );
-		$budget  = $maxChars > 0 ? $maxChars : ( 1 === $nLangs ? 6000 : max( 1500, min( 6000, intdiv( 14000, $nLangs ) ) ) );
+	public static function chunkItems( array $items, int $nLangs = 1, int $maxChars = 0, int $maxSegs = 40, array $overrides = array() ): array {
+		$nLangs     = max( 1, $nLangs );
+		$isSmallOut = self::maxOutputTokens( $overrides ) <= 8192;
+		if ( $maxChars > 0 ) {
+			$budget = $maxChars;
+		} elseif ( 1 === $nLangs ) {
+			$budget = $isSmallOut ? 4000 : 6000;
+		} else {
+			$pool   = $isSmallOut ? 5000 : 10000;
+			$floor  = $isSmallOut ? 300 : 400;
+			$ceil   = $isSmallOut ? 4000 : 6000;
+			$budget = max( $floor, min( $ceil, intdiv( $pool, $nLangs ) ) );
+		}
 		$maxSegs = max( 1, $maxSegs );
-		$chunks  = array();
-		$cur     = array();
-		$curLen  = 0;
+		if ( $nLangs > 1 ) {
+			$segPool = $isSmallOut ? 48 : 80;
+			$maxSegs = min( $maxSegs, max( 4, intdiv( $segPool, $nLangs ) ) );
+		} elseif ( $isSmallOut ) {
+			$maxSegs = min( $maxSegs, 30 );
+		}
+		$chunks = array();
+		$cur    = array();
+		$curLen = 0;
 		foreach ( array_values( $items ) as $item ) {
 			$len = function_exists( 'mb_strlen' ) ? mb_strlen( (string) ( $item['source'] ?? '' ), 'UTF-8' ) : strlen( (string) ( $item['source'] ?? '' ) );
 			if ( ! empty( $cur ) && ( $curLen + $len > $budget || count( $cur ) >= $maxSegs ) ) {
@@ -369,7 +406,7 @@ final class LlmClient {
 		}
 
 		$units = array();
-		foreach ( self::chunkItems( array_values( $dirtyItems ), 1 ) as $chunk ) {
+		foreach ( self::chunkItems( array_values( $dirtyItems ), 1, 0, 40, $overrides ) as $chunk ) {
 			$units[] = array(
 				'langs'   => array( $lang ),
 				'items'   => $chunk,
@@ -492,19 +529,21 @@ final class LlmClient {
 				$idxMap[ (string) ( $i + 1 ) ] = $item;
 			}
 			$state[ $ui ] = array(
-				'langs'      => $langs,
-				'idx'        => $idxMap,
-				'unit'       => $unit,
-				'cand'       => array_fill_keys( $langs, array() ),
-				'repair'     => array(),
-				'error'      => '',
-				'failed'     => false,
-				'budget'     => false,
-				'repaired'   => array_fill_keys( $langs, 0 ),
-				'rejected'   => array_fill_keys( $langs, 0 ),
-				'rep_hashes' => array_fill_keys( $langs, array() ),
-				'final'      => array_fill_keys( $langs, array() ),
-				'emitted'    => array_fill_keys( $langs, array() ),
+				'langs'       => $langs,
+				'idx'         => $idxMap,
+				'unit'        => $unit,
+				'cand'        => array_fill_keys( $langs, array() ),
+				'repair'      => array(),
+				'split_sids'  => array(),
+				'split_error' => '',
+				'error'       => '',
+				'failed'      => false,
+				'budget'      => false,
+				'repaired'    => array_fill_keys( $langs, 0 ),
+				'rejected'    => array_fill_keys( $langs, 0 ),
+				'rep_hashes'  => array_fill_keys( $langs, array() ),
+				'final'       => array_fill_keys( $langs, array() ),
+				'emitted'     => array_fill_keys( $langs, array() ),
 			);
 			if ( empty( $langs ) || empty( $idxMap ) ) {
 				continue;
@@ -528,6 +567,158 @@ final class LlmClient {
 		};
 		$run1  = self::dispatchMany( $calls, $overrides, $pass1Exec );
 		$stats = $run1['stats'];
+
+		// Automatic split-in-half retry for output-truncated chunks (max 4 rounds; stops at 1-item sub-chunks).
+		$splitJobs = array();
+		foreach ( $state as $ui => &$st ) {
+			if ( empty( $st['split_sids'] ) ) {
+				continue;
+			}
+			$sids             = array_values( $st['split_sids'] );
+			$st['split_sids'] = array();
+			if ( count( $sids ) > 1 ) {
+				$mid         = intdiv( count( $sids ), 2 );
+				$splitJobs[] = array( 'ui' => (int) $ui, 'sids' => array_slice( $sids, 0, $mid ) );
+				$splitJobs[] = array( 'ui' => (int) $ui, 'sids' => array_slice( $sids, $mid ) );
+			} else {
+				$splitJobs[] = array( 'ui' => (int) $ui, 'sids' => $sids );
+			}
+		}
+		unset( $st );
+
+		for ( $splitRound = 0; $splitRound < 4 && ! empty( $splitJobs ); $splitRound++ ) {
+			$splitCalls   = array();
+			$splitJobMeta = array();
+			foreach ( $splitJobs as $ji => $job ) {
+				$ui     = (int) $job['ui'];
+				$subIdx = array();
+				$subMap = array();
+				foreach ( array_values( $job['sids'] ) as $k => $origSid ) {
+					$subSid            = (string) ( $k + 1 );
+					$subIdx[ $subSid ] = $state[ $ui ]['idx'][ $origSid ];
+					$subMap[ $subSid ] = (string) $origSid;
+				}
+				$splitCalls[ $ji ]   = array(
+					'sys'  => $sys,
+					'user' => self::buildUserPrompt( $state[ $ui ]['langs'], $subIdx, (string) ( $state[ $ui ]['unit']['summary'] ?? '' ), $overrides ),
+				);
+				$splitJobMeta[ $ji ] = array(
+					'ui'      => $ui,
+					'sids'    => array_values( $job['sids'] ),
+					'sub_map' => $subMap,
+				);
+			}
+
+			$nextSplitJobs            = array();
+			$splitExec                = $exec;
+			$splitExec['side']        = array();
+			$splitExec['concurrency'] = (int) $stats['concurrency'];
+			$splitExec['on_result']   = static function ( $ji, array $res ) use ( &$state, &$nextSplitJobs, $splitJobMeta, $emit, $splitRound ): void {
+				$meta    = $splitJobMeta[ $ji ];
+				$ui      = (int) $meta['ui'];
+				$jobSids = (array) $meta['sids'];
+				$subMap  = (array) $meta['sub_map'];
+				$st      = &$state[ $ui ];
+
+				if ( empty( $res['ok'] ) ) {
+					if ( ! empty( $res['budget'] ) ) {
+						$st['budget'] = true;
+					}
+					if ( '' === $st['error'] ) {
+						$st['error'] = (string) ( $res['error'] ?? 'LLM split retry failed.' );
+					}
+					return;
+				}
+				$multi       = count( $st['langs'] ) > 1;
+				$isTruncated = ! empty( $res['truncated'] );
+				$parsed      = self::parseJsonObject( (string) $res['content'] );
+				if ( is_array( $parsed ) && $multi ) {
+					$parsed = self::normalizeMulti( $parsed, $st['langs'] );
+				}
+				if ( ! self::isValidIdMap( $parsed ) ) {
+					if ( $isTruncated && count( $jobSids ) > 1 && $splitRound < 3 ) {
+						$mid             = intdiv( count( $jobSids ), 2 );
+						$nextSplitJobs[] = array( 'ui' => $ui, 'sids' => array_slice( $jobSids, 0, $mid ) );
+						$nextSplitJobs[] = array( 'ui' => $ui, 'sids' => array_slice( $jobSids, $mid ) );
+						return;
+					}
+					if ( '' === $st['error'] ) {
+						$st['error'] = $isTruncated
+							? 'LLM output truncated before completing JSON object.'
+							: 'LLM returned invalid JSON object (expected 1-based short-ID map).';
+					}
+					return;
+				}
+
+				$missingInJob = array();
+				foreach ( $subMap as $subSid => $origSid ) {
+					$item = $st['idx'][ $origSid ];
+					foreach ( $st['langs'] as $l ) {
+						if ( isset( $st['emitted'][ $l ][ $origSid ] ) ) {
+							continue;
+						}
+						$out = self::outputFor( $parsed, (string) $subSid, (string) $item['seg_hash'], $l, $multi );
+						if ( '' === $out ) {
+							$missingInJob[ $origSid ]       = true;
+							$st['repair'][ $l ][ $origSid ] = array(
+								'previous_output' => '',
+								'fix_required'    => array( 'missing_from_response' ),
+							);
+							continue;
+						}
+						unset( $st['repair'][ $l ][ $origSid ] );
+						$check = Glossary::validateIntegrity( (string) $item['source'], $out, (string) $item['ctx'] );
+						if ( ! $check['valid'] ) {
+							$st['repair'][ $l ][ $origSid ] = array(
+								'previous_output' => $out,
+								'fix_required'    => $check['reasons'],
+							);
+						}
+						$st['cand'][ $l ][ $origSid ] = $out;
+					}
+				}
+				foreach ( $st['langs'] as $l ) {
+					if ( isset( $st['repair'][ $l ] ) && empty( $st['repair'][ $l ] ) ) {
+						unset( $st['repair'][ $l ] );
+					}
+				}
+				$emit( $ui, self::takeValidCandidates( $st ) );
+
+				if ( $isTruncated && ! empty( $missingInJob ) && $splitRound < 3 ) {
+					$missList = array_values( array_map( 'strval', array_keys( $missingInJob ) ) );
+					foreach ( $missList as $msid ) {
+						foreach ( $st['langs'] as $l ) {
+							if ( isset( $st['repair'][ $l ][ $msid ] ) && '' === (string) ( $st['repair'][ $l ][ $msid ]['previous_output'] ?? '' ) ) {
+								unset( $st['repair'][ $l ][ $msid ] );
+							}
+						}
+					}
+					foreach ( $st['langs'] as $l ) {
+						if ( isset( $st['repair'][ $l ] ) && empty( $st['repair'][ $l ] ) ) {
+							unset( $st['repair'][ $l ] );
+						}
+					}
+					if ( count( $missList ) > 1 ) {
+						$mid             = intdiv( count( $missList ), 2 );
+						$nextSplitJobs[] = array( 'ui' => $ui, 'sids' => array_slice( $missList, 0, $mid ) );
+						$nextSplitJobs[] = array( 'ui' => $ui, 'sids' => array_slice( $missList, $mid ) );
+					} elseif ( count( $missList ) < count( $jobSids ) ) {
+						$nextSplitJobs[] = array( 'ui' => $ui, 'sids' => $missList );
+					}
+				}
+			};
+			$runSplit             = self::dispatchMany( $splitCalls, $overrides, $splitExec );
+			$stats['requests']   += (int) $runSplit['stats']['requests'];
+			$stats['throttled']  += (int) $runSplit['stats']['throttled'];
+			$stats['concurrency'] = (int) $runSplit['stats']['concurrency'];
+			foreach ( $runSplit['stats']['usage'] as $uk => $uv ) {
+				$stats['usage'][ $uk ] = (int) ( $stats['usage'][ $uk ] ?? 0 ) + (int) $uv;
+			}
+			if ( ! empty( $runSplit['stats']['budget_stopped'] ) ) {
+				$stats['budget_stopped'] = true;
+			}
+			$splitJobs = $nextSplitJobs;
+		}
 
 		// Targeted Repair Pass (one request per unit, only failing id/language pairs).
 		$repairCalls = array();
@@ -571,7 +762,9 @@ final class LlmClient {
 			}
 			$err = (string) $st['error'];
 			if ( ! $hasAny && '' === $err ) {
-				$err = empty( $st['idx'] ) ? '' : 'No valid translated segments passed integrity checks.';
+				$err = '' !== (string) ( $st['split_error'] ?? '' )
+					? (string) $st['split_error']
+					: ( empty( $st['idx'] ) ? '' : 'No valid translated segments passed integrity checks.' );
 			}
 			$out[ $ui ] = array(
 				'ok'              => $hasAny || empty( $st['idx'] ),
@@ -764,25 +957,38 @@ final class LlmClient {
 			$st['error']  = (string) ( $res['error'] ?? 'LLM request failed.' );
 			return;
 		}
-		$multi  = count( $st['langs'] ) > 1;
-		$parsed = self::parseJsonObject( (string) $res['content'] );
+		$multi       = count( $st['langs'] ) > 1;
+		$isTruncated = ! empty( $res['truncated'] );
+		$parsed      = self::parseJsonObject( (string) $res['content'] );
 		if ( is_array( $parsed ) && $multi ) {
 			$parsed = self::normalizeMulti( $parsed, $st['langs'] );
 		}
 		if ( ! self::isValidIdMap( $parsed ) ) {
+			if ( $isTruncated && count( $st['idx'] ) > 1 ) {
+				$st['split_sids']  = array_values( array_map( 'strval', array_keys( $st['idx'] ) ) );
+				$st['split_error'] = 'LLM output truncated (max_tokens reached).';
+				return;
+			}
 			$st['failed'] = true;
-			$st['error']  = 'LLM returned invalid JSON object (expected 1-based short-ID map).';
+			$st['error']  = $isTruncated
+				? 'LLM output truncated before completing JSON object.'
+				: 'LLM returned invalid JSON object (expected 1-based short-ID map).';
 			return;
 		}
+		$missingSids = array();
 		foreach ( $st['idx'] as $sid => $item ) {
 			$sid = (string) $sid;
 			foreach ( $st['langs'] as $l ) {
 				$out = self::outputFor( $parsed, $sid, (string) $item['seg_hash'], $l, $multi );
 				if ( '' === $out ) {
-					$st['repair'][ $l ][ $sid ] = array(
-						'previous_output' => '',
-						'fix_required'    => array( 'missing_from_response' ),
-					);
+					if ( $isTruncated ) {
+						$missingSids[ $sid ] = true;
+					} else {
+						$st['repair'][ $l ][ $sid ] = array(
+							'previous_output' => '',
+							'fix_required'    => array( 'missing_from_response' ),
+						);
+					}
 					continue;
 				}
 				$check = Glossary::validateIntegrity( (string) $item['source'], $out, (string) $item['ctx'] );
@@ -794,6 +1000,10 @@ final class LlmClient {
 				}
 				$st['cand'][ $l ][ $sid ] = $out;
 			}
+		}
+		if ( $isTruncated && ! empty( $missingSids ) ) {
+			$st['split_sids']  = array_values( array_map( 'strval', array_keys( $missingSids ) ) );
+			$st['split_error'] = 'LLM output truncated (max_tokens reached).';
 		}
 	}
 
@@ -1329,10 +1539,11 @@ final class LlmClient {
 		$label = 'gemini' === $preset ? 'Gemini' : ( 'anthropic' === $preset ? 'Anthropic' : 'LLM' );
 		if ( $code < 200 || $code >= 300 ) {
 			$msg = $data['error']['message'] ?? ( $label . ' HTTP ' . $code );
-			return array( 'ok' => false, 'content' => '', 'error' => (string) $msg, 'http_code' => $code );
+			return array( 'ok' => false, 'content' => '', 'error' => (string) $msg, 'http_code' => $code, 'truncated' => false );
 		}
-		$txt   = '';
-		$usage = array( 'prompt_tokens' => 0, 'completion_tokens' => 0, 'cached_tokens' => 0 );
+		$txt       = '';
+		$truncated = false;
+		$usage     = array( 'prompt_tokens' => 0, 'completion_tokens' => 0, 'cached_tokens' => 0 );
 		if ( 'gemini' === $preset ) {
 			$parts = $data['candidates'][0]['content']['parts'] ?? array();
 			if ( is_array( $parts ) ) {
@@ -1345,6 +1556,7 @@ final class LlmClient {
 					}
 				}
 			}
+			$truncated                  = ( 'MAX_TOKENS' === strtoupper( (string) ( $data['candidates'][0]['finishReason'] ?? '' ) ) );
 			$um                         = (array) ( $data['usageMetadata'] ?? array() );
 			$usage['prompt_tokens']     = (int) ( $um['promptTokenCount'] ?? 0 );
 			$usage['completion_tokens'] = (int) ( $um['candidatesTokenCount'] ?? 0 );
@@ -1359,6 +1571,7 @@ final class LlmClient {
 					}
 				}
 			}
+			$truncated                  = ( 'max_tokens' === strtolower( (string) ( $data['stop_reason'] ?? '' ) ) );
 			$um                         = (array) ( $data['usage'] ?? array() );
 			$usage['prompt_tokens']     = (int) ( $um['input_tokens'] ?? 0 );
 			$usage['completion_tokens'] = (int) ( $um['output_tokens'] ?? 0 );
@@ -1366,6 +1579,7 @@ final class LlmClient {
 			$empty                      = 'Empty Claude response';
 		} else {
 			$txt                        = (string) ( $data['choices'][0]['message']['content'] ?? '' );
+			$truncated                  = ( 'length' === strtolower( (string) ( $data['choices'][0]['finish_reason'] ?? '' ) ) );
 			$um                         = (array) ( $data['usage'] ?? array() );
 			$usage['prompt_tokens']     = (int) ( $um['prompt_tokens'] ?? 0 );
 			$usage['completion_tokens'] = (int) ( $um['completion_tokens'] ?? 0 );
@@ -1373,7 +1587,7 @@ final class LlmClient {
 			$empty                      = 'Empty LLM response';
 		}
 		$txt = trim( $txt );
-		return array( 'ok' => '' !== $txt, 'content' => $txt, 'error' => '' === $txt ? $empty : '', 'http_code' => $code, 'usage' => $usage );
+		return array( 'ok' => '' !== $txt, 'content' => $txt, 'error' => '' === $txt ? $empty : '', 'http_code' => $code, 'usage' => $usage, 'truncated' => $truncated );
 	}
 
 	/**
@@ -1496,13 +1710,15 @@ final class LlmClient {
 				++$stats['throttled'];
 				$conc                 = max( 1, intdiv( $conc, 2 ) );
 				$stats['concurrency'] = $conc;
-				$sleepUs              = min( 8000000, $transient * ( 1 << min( 3, $stats['throttled'] - 1 ) ) );
-				if ( $deadline > 0 ) {
-					$nowAfter = null !== $clock ? (float) call_user_func( $clock ) : microtime( true );
-					$remUs    = (int) floor( ( $deadline - $nowAfter ) * 1000000 );
-					$sleepUs  = $remUs > 0 ? min( $sleepUs, $remUs ) : 0;
+				if ( ! empty( $retry ) || ! empty( $queue ) ) {
+					$sleepUs = min( 8000000, $transient * ( 1 << min( 3, $stats['throttled'] - 1 ) ) );
+					if ( $deadline > 0 ) {
+						$nowAfter = null !== $clock ? (float) call_user_func( $clock ) : microtime( true );
+						$remUs    = (int) floor( ( $deadline - $nowAfter ) * 1000000 );
+						$sleepUs  = $remUs > 0 ? min( $sleepUs, $remUs ) : 0;
+					}
+					self::backoffSleep( $sleepUs );
 				}
-				self::backoffSleep( $sleepUs );
 			}
 			$queue = array_merge( $retry, $queue );
 		}
@@ -1608,6 +1824,7 @@ final class LlmClient {
 				'follow_redirects' => ( $redirs > 0 ),
 				'redirects'        => $redirs,
 				'verify'           => ( $verify && '' !== $caFile && is_file( $caFile ) ) ? $caFile : $verify,
+				'verifyname'       => $verify,
 			);
 			if ( class_exists( '\WP_HTTP_Proxy' ) ) {
 				$proxy = new \WP_HTTP_Proxy();
@@ -1665,16 +1882,34 @@ final class LlmClient {
 			'timeout' => (float) ( $h['timeout'] ?? 90 ),
 			'headers' => (array) ( $h['headers'] ?? array() ),
 		);
-		if ( 'GET' === strtoupper( (string) ( $h['type'] ?? 'POST' ) ) ) {
-			$args['redirection'] = empty( $h['safe_check'] ) ? max( 0, min( 2, (int) ( $h['redirection'] ?? 0 ) ) ) : 0;
-			if ( array_key_exists( 'sslverify', $h ) ) {
-				$args['sslverify'] = (bool) $h['sslverify'];
+		$connTo    = isset( $h['connect_timeout'] ) ? (int) $h['connect_timeout'] : 0;
+		$curlCb    = null;
+		$hookAdded = false;
+		if ( $connTo > 0 && function_exists( 'add_action' ) && function_exists( 'remove_action' ) ) {
+			$curlCb = static function ( $handle ) use ( $connTo ): void {
+				if ( defined( 'CURLOPT_CONNECTTIMEOUT' ) && function_exists( 'curl_setopt' ) ) {
+					@curl_setopt( $handle, CURLOPT_CONNECTTIMEOUT, $connTo );
+				}
+			};
+			add_action( 'http_api_curl', $curlCb, 10, 1 );
+			$hookAdded = true;
+		}
+		try {
+			if ( 'GET' === strtoupper( (string) ( $h['type'] ?? 'POST' ) ) ) {
+				$args['redirection'] = empty( $h['safe_check'] ) ? max( 0, min( 2, (int) ( $h['redirection'] ?? 0 ) ) ) : 0;
+				if ( array_key_exists( 'sslverify', $h ) ) {
+					$args['sslverify'] = (bool) $h['sslverify'];
+				}
+				$resp = function_exists( 'wp_remote_get' ) ? wp_remote_get( (string) $h['url'], $args ) : null;
+			} else {
+				$args['redirection'] = 0;
+				$args['body']        = (string) ( $h['body'] ?? '' );
+				$resp                = self::httpPost( (string) $h['url'], $args );
 			}
-			$resp = function_exists( 'wp_remote_get' ) ? wp_remote_get( (string) $h['url'], $args ) : null;
-		} else {
-			$args['redirection'] = 0;
-			$args['body']        = (string) ( $h['body'] ?? '' );
-			$resp                = self::httpPost( (string) $h['url'], $args );
+		} finally {
+			if ( $hookAdded && null !== $curlCb ) {
+				remove_action( 'http_api_curl', $curlCb, 10 );
+			}
 		}
 		if ( null === $resp || is_wp_error( $resp ) ) {
 			return array( 'code' => 0, 'body' => '', 'error' => null === $resp ? 'HTTP API unavailable.' : (string) $resp->get_error_message(), 'url' => (string) ( $h['url'] ?? '' ) );

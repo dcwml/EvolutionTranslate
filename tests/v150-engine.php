@@ -1419,14 +1419,24 @@ namespace {
 		'v1.5.0 C5 Mode B translates scheduled_prefetch via local HTML (0 HTTP GETs), persists to global.php, and keeps write_coverage=false'
 	);
 
-	// 8f. On publish (`future -> publish`), normal flow takes over and writes real 100% coverage immediately!
+	// 8f. On publish (`future -> publish`), bypass partial local coverage recalc and enqueue full-page publish fetch (v1.5.1 P0-1).
 	$futurePost->post_status                  = 'publish';
 	$engDb->postsMap[5302]['post_status']     = 'publish';
 	QueueWorker::onTransitionPostStatus( 'publish', 'future', $futurePost );
 	evot_assert(
-		100.0 === BundleStore::getCoverage( 'es', 5302 )
+		0.0 === BundleStore::getCoverage( 'es', 5302 )
+		&& 'publish' === (string) ( $engDb->queue[0]['reason'] ?? '' )
+		&& 'pending' === (string) ( $engDb->queue[0]['status'] ?? '' )
+		&& '' === (string) get_post_meta( 5302, '_evot_prefetch_hash', true )
 		&& '' !== (string) get_post_meta( 5302, '_evot_content_hash', true ),
-		'v1.5.0 C5 future -> publish hands off to normal publish flow and writes real 100% coverage immediately'
+		'v1.5.1 P0-1 C5 future -> publish bypasses partial local coverage, enqueues reason=publish, and keeps coverage=0.0 until full-page fetch'
+	);
+	$c5PubTick = QueueWorker::processTick( 2 );
+	evot_assert(
+		1 === (int) $c5PubTick['processed']
+		&& 'done' === $engDb->queue[0]['status']
+		&& 100.0 === BundleStore::getCoverage( 'es', 5302 ),
+		'v1.5.1 P0-1 C5 full-page tick after future -> publish writes real 100% coverage and marks row done'
 	);
 
 	// 8g. Moving a future post back to draft purges its pending scheduled_prefetch row.
