@@ -43,8 +43,11 @@ final class SeoHead {
 
 		// Rank Math & WP Core XML Sitemap integration.
 		if ( Options::get( 'sitemap_multilang', 1 ) ) {
-			add_filter( 'rank_math/sitemap/entry', array( __CLASS__, 'filterRankMathSitemapEntry' ), 20, 3 );
+			add_filter( 'rank_math/sitemap/entry', array( __CLASS__, 'tagSitemapEntry' ), 20, 3 );
 			add_filter( 'rank_math/sitemap/url', array( __CLASS__, 'appendRankMathMultilangUrls' ), 20, 2 );
+			// Yoast SEO shares the identical wire contract (array entry tagger + rendered <url> block appender).
+			add_filter( 'wpseo_sitemap_entry', array( __CLASS__, 'tagSitemapEntry' ), 20, 3 );
+			add_filter( 'wpseo_sitemap_url', array( __CLASS__, 'appendRankMathMultilangUrls' ), 20, 2 );
 			add_action( 'init', array( __CLASS__, 'registerDedicatedMultilangSitemap' ), 20 );
 		}
 	}
@@ -233,14 +236,15 @@ final class SeoHead {
 	}
 
 	/**
-	 * Tag Rank Math sitemap entry with `post_type` and `ID` so `rank_math/sitemap/url` can enforce excluded CPTs & 95% Gate.
+	 * Tag a sitemap entry with `post_type` and `ID` so `appendRankMathMultilangUrls` can enforce excluded CPTs & 95% Gate.
+	 * Registered on both Rank Math `rank_math/sitemap/entry` and Yoast `wpseo_sitemap_entry` (wire-compatible signatures).
 	 *
 	 * @param array<string,mixed>|false $url    Sitemap entry.
 	 * @param string                    $type   Entry type (`post`, `term`, `user`).
 	 * @param object                    $object Underlying WP_Post / WP_Term.
 	 * @return array<string,mixed>|false
 	 */
-	public static function filterRankMathSitemapEntry( $url, $type, $object ) {
+	public static function tagSitemapEntry( $url, $type, $object ) {
 		if ( is_array( $url ) ) {
 			$url['_evot_type'] = (string) $type;
 			if ( 'post' === $type && is_object( $object ) ) {
@@ -320,14 +324,14 @@ final class SeoHead {
 	}
 
 	/**
-	 * Provide a lightweight standalone XML sitemap endpoint `/?evot_sitemap=1` for sites WITHOUT Rank Math
-	 * (and auto-reference it in `/robots.txt` when Rank Math is inactive), strictly filtered by the 95% Indexation Gate.
+	 * Provide a lightweight standalone XML sitemap endpoint `/?evot_sitemap=1` for sites WITHOUT Rank Math or Yoast
+	 * (and auto-reference it in `/robots.txt` when neither is active), strictly filtered by the 95% Indexation Gate.
 	 */
 	public static function registerDedicatedMultilangSitemap(): void {
 		if ( ! empty( $_GET['evot_sitemap'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended
 			self::renderStandaloneMultilangSitemap();
 		}
-		if ( ! defined( 'RANK_MATH_VERSION' ) ) {
+		if ( ! defined( 'RANK_MATH_VERSION' ) && ! defined( 'WPSEO_VERSION' ) ) {
 			add_filter( 'robots_txt', array( __CLASS__, 'appendRobotsSitemapLine' ), 99, 2 );
 		}
 	}

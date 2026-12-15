@@ -376,14 +376,14 @@ $GLOBALS['_evot_mock_view']['queried_id']  = 42;
 evot_assert( ! SeoHead::isCurrentRequestGated(), 'Singular post with 100% coverage passes gate' );
 
 // Sitemap filtering: `term` / `user` / unknown archive URLs must NOT receive foreign URLs; verified `post` DOES.
-$termEntry = SeoHead::filterRankMathSitemapEntry( array( 'loc' => 'https://example.com/category/guides/' ), 'term', (object) array( 'term_id' => 5 ) );
+$termEntry = SeoHead::tagSitemapEntry( array( 'loc' => 'https://example.com/category/guides/' ), 'term', (object) array( 'term_id' => 5 ) );
 $termXml   = SeoHead::appendRankMathMultilangUrls( "<url><loc>https://example.com/category/guides/</loc></url>\n", $termEntry );
 evot_assert( false === strpos( $termXml, '/es/category/guides/' ), 'Category term sitemap entry does NOT emit foreign URLs' );
 
 $unknownXml = SeoHead::appendRankMathMultilangUrls( "<url><loc>https://example.com/author/admin/</loc></url>\n", array( 'loc' => 'https://example.com/author/admin/' ) );
 evot_assert( false === strpos( $unknownXml, '/es/author/admin/' ), 'Unresolved author URL does NOT inherit postId=0 in sitemap' );
 
-$postEntry = SeoHead::filterRankMathSitemapEntry( array( 'loc' => 'https://example.com/modular-sofas/' ), 'post', (object) array( 'ID' => 42, 'post_type' => 'page' ) );
+$postEntry = SeoHead::tagSitemapEntry( array( 'loc' => 'https://example.com/modular-sofas/' ), 'post', (object) array( 'ID' => 42, 'post_type' => 'page' ) );
 $postXml   = SeoHead::appendRankMathMultilangUrls( "<url><loc>https://example.com/modular-sofas/</loc></url>\n", $postEntry );
 evot_assert( false !== strpos( $postXml, 'https://example.com/es/modular-sofas/' ), 'Verified 100% page DOES emit foreign URL in sitemap' );
 
@@ -3481,6 +3481,27 @@ try {
 evot_assert( true === $mismatchCaught, '37h: Hardened mock wpdb::prepare() rejects placeholder/argument count mismatches' );
 
 unset( $GLOBALS['_evot_mock_get_count'], $GLOBALS['wpdb'] );
+
+// 37i. Yoast SEO sitemap cache synergy: purgePost() syncs Yoast sitemap caches (SEO correctness, cache_synergy-independent).
+if ( ! class_exists( 'WPSEO_Sitemaps_Cache' ) ) {
+	class WPSEO_Sitemaps_Cache {
+		public static $calls = array();
+		public static function clear( $types = array() ) {
+			self::$calls[] = 'clear';
+		}
+		public static function invalidate_post( $post_id ) {
+			self::$calls[] = 'invalidate_post:' . (string) $post_id;
+		}
+	}
+}
+require_once EVOT_DIR . 'includes/CacheBridge.php';
+WPSEO_Sitemaps_Cache::$calls = array();
+\EvolutionTranslate\CacheBridge::purgePost( 42, array() );
+evot_assert( in_array( 'invalidate_post:42', WPSEO_Sitemaps_Cache::$calls, true ), 'purgePost(post) invalidates Yoast sitemap cache for that post' );
+
+WPSEO_Sitemaps_Cache::$calls = array();
+\EvolutionTranslate\CacheBridge::purgePost( 0, array() );
+evot_assert( in_array( 'clear', WPSEO_Sitemaps_Cache::$calls, true ), 'purgePost(site-wide) clears all Yoast sitemap caches' );
 
 // Clean temporary test directory.
 $it = new RecursiveIteratorIterator(

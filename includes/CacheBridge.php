@@ -51,6 +51,16 @@ final class CacheBridge {
 	 * @return array<int,string> Purged absolute URLs (empty when full-site flush or cache synergy disabled).
 	 */
 	public static function purgePost( int $post_id = 0, array $langs = array() ): array {
+		// Sitemap XML freshness is SEO correctness, not a page-cache preference: sync Yoast sitemap caches
+		// even when cache_synergy is off, so freshly-completed translations appear on the next sitemap render.
+		if ( class_exists( '\\WPSEO_Sitemaps_Cache' ) ) {
+			if ( $post_id <= 0 ) {
+				\WPSEO_Sitemaps_Cache::clear();
+			} else {
+				\WPSEO_Sitemaps_Cache::invalidate_post( $post_id );
+			}
+		}
+
 		if ( ! Options::get( 'cache_synergy', 1 ) ) {
 			return array();
 		}
