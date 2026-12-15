@@ -132,7 +132,20 @@ final class Cli extends \WP_CLI_Command {
 			$opts['llm_concurrency'] = max( 1, min( 16, (int) $assoc_args['concurrency'] ) );
 		}
 		if ( isset( $assoc_args['lang'] ) && '' !== trim( (string) $assoc_args['lang'] ) ) {
-			$opts['only_langs'] = array_values( array_filter( array_map( 'sanitize_key', explode( ',', (string) $assoc_args['lang'] ) ) ) );
+			$requested = array_values( array_unique( array_filter( array_map( 'sanitize_key', explode( ',', (string) $assoc_args['lang'] ) ) ) ) );
+			$active    = array_values( Options::targetLangs() );
+			$matched   = array_values( array_intersect( $active, $requested ) );
+			if ( empty( $matched ) ) {
+				\WP_CLI::error(
+					sprintf(
+						'No active target languages matched --lang=%s (active: %s).',
+						(string) $assoc_args['lang'],
+						! empty( $active ) ? implode( ',', $active ) : 'none'
+					)
+				);
+				return;
+			}
+			$opts['only_langs'] = $matched;
 		}
 
 		$batchNum         = 0;

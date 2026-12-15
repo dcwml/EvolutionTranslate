@@ -231,7 +231,7 @@ final class Pipeline {
 			$remPosts     = (int) ( $remSummary['pending_posts'] ?? 0 );
 			$remJobs      = (int) ( $remSummary['pending_jobs'] ?? 0 );
 			$remExhausted = (int) ( $remSummary['exhausted_failed'] ?? 0 );
-			if ( 0 === $remPosts && class_exists( __NAMESPACE__ . '\\Notifier' ) ) {
+			if ( ( 0 === $remPosts || 0 === QueueWorker::countPublishedPendingPosts( true ) ) && class_exists( __NAMESPACE__ . '\\Notifier' ) ) {
 				Notifier::onQueueDrained();
 			}
 			if ( 0 === $remPosts && class_exists( __NAMESPACE__ . '\\UpgradeAuditor' ) ) {
@@ -332,25 +332,36 @@ final class Pipeline {
 		$qTbl         = $wpdb->prefix . 'evot_queue';
 		$placeholders = implode( ',', array_fill( 0, count( $queryLangs ), '%s' ) );
 		$fetchCap     = min( 1000, max( 100, $maxPages * max( 1, count( $queryLangs ) ) * 4 ) );
-		if ( $onlyPostId > 0 ) {
-			$queryArgs = array_merge( $queryLangs, array( $onlyPostId, $fetchCap ) );
-			$rows      = $wpdb->get_results(
-				$wpdb->prepare(
-					"SELECT * FROM {$qTbl} WHERE status IN ('pending','failed') AND attempts < 3 AND lang IN ({$placeholders}) AND post_id = %d ORDER BY (reason = 'scheduled_prefetch') ASC, (status = 'failed') ASC, updated_at ASC LIMIT %d",
-					...$queryArgs
-				),
-				ARRAY_A
-			);
-		} else {
-			$queryArgs = array_merge( $queryLangs, array( $fetchCap ) );
-			$rows      = $wpdb->get_results(
-				$wpdb->prepare(
-					"SELECT * FROM {$qTbl} WHERE status IN ('pending','failed') AND attempts < 3 AND lang IN ({$placeholders}) ORDER BY (reason = 'scheduled_prefetch') ASC, (status = 'failed') ASC, updated_at ASC LIMIT %d",
-					...$queryArgs
-				),
-				ARRAY_A
-			);
+		$excludeIds   = array();
+		foreach ( array_keys( $excludePostIds ) as $epid ) {
+			$epid = (int) $epid;
+			if ( $epid > 0 ) {
+				$excludeIds[] = $epid;
+			}
 		}
+		if ( $onlyPostId > 0 && in_array( $onlyPostId, $excludeIds, true ) ) {
+			return array( 'had_rows' => false, 'posts' => array() );
+		}
+
+		$whereExtra = '';
+		$extraArgs  = array();
+		if ( $onlyPostId > 0 ) {
+			$whereExtra  .= ' AND post_id = %d';
+			$extraArgs[]  = $onlyPostId;
+		} elseif ( ! empty( $excludeIds ) ) {
+			$sqlExcl     = array_slice( $excludeIds, 0, 5000 );
+			$exclPh      = implode( ',', array_fill( 0, count( $sqlExcl ), '%d' ) );
+			$whereExtra .= " AND post_id NOT IN ({$exclPh})";
+			$extraArgs   = array_merge( $extraArgs, $sqlExcl );
+		}
+		$queryArgs = array_merge( $queryLangs, $extraArgs, array( $fetchCap ) );
+		$rows      = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT * FROM {$qTbl} WHERE status IN ('pending','failed') AND attempts < 3 AND lang IN ({$placeholders}){$whereExtra} ORDER BY (reason = 'scheduled_prefetch') ASC, (status = 'failed') ASC, updated_at ASC LIMIT %d",
+				...$queryArgs
+			),
+			ARRAY_A
+		);
 
 		if ( empty( $rows ) || ! is_array( $rows ) ) {
 			return array( 'had_rows' => false, 'posts' => array() );
@@ -560,12 +571,7 @@ final class Pipeline {
 				$dirtyH = (array) ( $langSt['dirty_hashes'] ?? array() );
 
 				if ( empty( $dirtyH ) && ! $isRetr ) {
-					$wpdb->update(
-						$qTbl,
-						array( 'status' => 'done', 'last_error' => null, 'updated_at' => current_time( 'mysql' ) ),
-						array( 'id' => $qid )
-					);
-					QueueWorker::resetPendingCache();
+					QueueWorker::markPostLangDone( $pid, $lang, false );
 					if ( empty( $pInfo['is_scheduled'] ) ) {
 						CacheBridge::purgePost( $pid, array( $lang ) );
 					}
@@ -585,12 +591,7 @@ final class Pipeline {
 						$dirtyItems[ $h ] = $seg;
 					}
 					if ( empty( $dirtyItems ) ) {
-						$wpdb->update(
-							$qTbl,
-							array( 'status' => 'done', 'last_error' => null, 'updated_at' => current_time( 'mysql' ) ),
-							array( 'id' => $qid )
-						);
-						QueueWorker::resetPendingCache();
+						QueueWorker::markPostLangDone( $pid, $lang, true );
 						++$processed;
 						$details[] = array( 'post_id' => $pid, 'lang' => $lang, 'saved' => 0, 'note' => 'all_locked_protected' );
 						continue;
@@ -634,12 +635,25 @@ final class Pipeline {
 		}
 
 		// 3. TranslationMemory autofill FIRST (zero-risk fills + minimal-edit fuzzy hints).
-		$accumNormal = array(); // [lang][seg_hash] => ['seg_hash','ctx','source','translated','post_id']
-		$accumForce  = array(); // [lang][seg_hash] => ... (for retranslate_all force=true)
-		$hintsByHash = array(); // [seg_hash][lang] => ['src','dst','score']
+		//    Unified write accumulator `[lang][seg_hash] => [..., 'force' => bool]` guarantees at most ONE DB upsert per `(lang, seg_hash)`.
+		$accum        = array();
+		$hintsByHash  = array(); // [seg_hash][lang] => ['src','dst','score']
+		$retransPairs = array(); // [lang][seg_hash] => true (pairs explicitly requiring fresh LLM retranslation in this batch)
+
+		foreach ( $rowWork as $pid => $langMap ) {
+			foreach ( $langMap as $lang => $rw ) {
+				if ( empty( $rw['is_retrans'] ) ) {
+					continue;
+				}
+				foreach ( array_keys( $rw['need_hashes'] ) as $nh ) {
+					$retransPairs[ $lang ][ $nh ] = true;
+				}
+			}
+		}
 
 		if ( ! empty( $tmItemsByHash ) && ! empty( $tmNeededLangs ) && class_exists( __NAMESPACE__ . '\\TranslationMemory' ) ) {
-			// Track exact `(lang, seg_hash)` pairs needed by non-retranslate rows so clean langs are never re-saved/counted.
+			// Track exact `(lang, seg_hash)` pairs needed ONLY by non-retranslate rows so clean langs and
+			// batch-shared retranslate pairs are never double-filled or double-upserted.
 			$neededByLang = array();
 			foreach ( $rowWork as $pid => $langMap ) {
 				foreach ( $langMap as $lang => $rw ) {
@@ -647,88 +661,111 @@ final class Pipeline {
 						continue;
 					}
 					foreach ( array_keys( $rw['need_hashes'] ) as $nh ) {
+						if ( ! empty( $retransPairs[ $lang ][ $nh ] ) ) {
+							continue;
+						}
 						$neededByLang[ $lang ][ $nh ] = true;
 					}
 				}
 			}
 
-			$tmLangs = array_keys( $tmNeededLangs );
-			$tmMulti = method_exists( TranslationMemory::class, 'autofillMulti' )
-				? TranslationMemory::autofillMulti( $tmLangs, array_values( $tmItemsByHash ) )
-				: self::autofillMultiFallback( $tmLangs, array_values( $tmItemsByHash ) );
+			$tmLangs = array_values( array_intersect( array_keys( $tmNeededLangs ), array_keys( $neededByLang ) ) );
+			if ( ! empty( $tmLangs ) ) {
+				$tmMulti = method_exists( TranslationMemory::class, 'autofillMulti' )
+					? TranslationMemory::autofillMulti( $tmLangs, array_values( $tmItemsByHash ) )
+					: self::autofillMultiFallback( $tmLangs, array_values( $tmItemsByHash ) );
 
-			foreach ( $tmLangs as $tl ) {
-				$tRes   = (array) ( $tmMulti[ $tl ] ?? array() );
-				$filled = (array) ( $tRes['filled'] ?? array() );
-				$hints  = (array) ( $tRes['hints'] ?? array() );
+				foreach ( $tmLangs as $tl ) {
+					$tRes   = (array) ( $tmMulti[ $tl ] ?? array() );
+					$filled = (array) ( $tRes['filled'] ?? array() );
+					$hints  = (array) ( $tRes['hints'] ?? array() );
 
-				foreach ( $filled as $fh => $fDst ) {
-					$fDst = trim( (string) $fDst );
-					if ( '' === $fDst || ! isset( $allSegMeta[ $fh ] ) || empty( $neededByLang[ $tl ][ $fh ] ) ) {
-						continue;
+					foreach ( $filled as $fh => $fDst ) {
+						$fDst = trim( (string) $fDst );
+						if ( '' === $fDst || ! isset( $allSegMeta[ $fh ] ) || empty( $neededByLang[ $tl ][ $fh ] ) ) {
+							continue;
+						}
+						$meta  = $allSegMeta[ $fh ];
+						$check = Glossary::validateIntegrity( (string) $meta['source'], $fDst, (string) $meta['ctx'] );
+						if ( empty( $check['valid'] ) ) {
+							continue;
+						}
+						$accum[ $tl ][ $fh ] = array(
+							'seg_hash'   => $fh,
+							'ctx'        => $meta['ctx'],
+							'source'     => $meta['source'],
+							'translated' => $fDst,
+							'post_id'    => $meta['post_id'],
+							'force'      => false,
+						);
+						++$bStats['tm_filled'];
 					}
-					$meta  = $allSegMeta[ $fh ];
-					$check = Glossary::validateIntegrity( (string) $meta['source'], $fDst, (string) $meta['ctx'] );
-					if ( empty( $check['valid'] ) ) {
-						continue;
-					}
-					$accumNormal[ $tl ][ $fh ] = array(
-						'seg_hash'   => $fh,
-						'ctx'        => $meta['ctx'],
-						'source'     => $meta['source'],
-						'translated' => $fDst,
-						'post_id'    => $meta['post_id'],
-					);
-					++$bStats['tm_filled'];
-				}
-				foreach ( $hints as $hh => $hInfo ) {
-					if ( ! empty( $neededByLang[ $tl ][ $hh ] ) && is_array( $hInfo ) && ! empty( $hInfo['src'] ) && ! empty( $hInfo['dst'] ) ) {
-						$hintsByHash[ $hh ][ $tl ] = $hInfo;
-					}
-				}
-			}
-
-			// Remove TM-filled hashes from every non-retranslate row's LLM need list.
-			foreach ( $rowWork as $pid => &$langMap ) {
-				foreach ( $langMap as $lang => &$rw ) {
-					if ( $rw['is_retrans'] || empty( $accumNormal[ $lang ] ) ) {
-						continue;
-					}
-					foreach ( array_keys( $rw['need_hashes'] ) as $nh ) {
-						if ( isset( $accumNormal[ $lang ][ $nh ] ) ) {
-							unset( $rw['need_hashes'][ $nh ] );
-							++$rw['tm_filled'];
+					foreach ( $hints as $hh => $hInfo ) {
+						if ( ! empty( $neededByLang[ $tl ][ $hh ] ) && is_array( $hInfo ) && ! empty( $hInfo['src'] ) && ! empty( $hInfo['dst'] ) ) {
+							$hintsByHash[ $hh ][ $tl ] = $hInfo;
 						}
 					}
 				}
+
+				// Remove TM-filled hashes from every non-retranslate row's LLM need list.
+				foreach ( $rowWork as $pid => &$langMap ) {
+					foreach ( $langMap as $lang => &$rw ) {
+						if ( $rw['is_retrans'] || empty( $accum[ $lang ] ) ) {
+							continue;
+						}
+						foreach ( array_keys( $rw['need_hashes'] ) as $nh ) {
+							if ( isset( $accum[ $lang ][ $nh ] ) ) {
+								unset( $rw['need_hashes'][ $nh ] );
+								++$rw['tm_filled'];
+							}
+						}
+					}
+				}
+				unset( $langMap, $rw );
 			}
-			unset( $langMap, $rw );
 		}
 
 		// 4. Cross-page & cross-language deduplication into LLM translation units.
+		//    Deduplicate shared `(lang, seg_hash)` across normal AND retranslate rows so each `(lang, seg_hash)`
+		//    is translated at most ONCE per batch (retranslate owns shared pairs and merges `force`).
 		$normalNeed   = array(); // [seg_hash] => ['langs'=>[lang=>true], 'posts'=>[pid=>true]]
 		$retransNeed  = array(); // [lang][seg_hash] => ['posts'=>[pid=>true], 'force'=>bool]
 		$rawPairCount = 0;
 
 		foreach ( $rowWork as $pid => $langMap ) {
 			foreach ( $langMap as $lang => $rw ) {
+				if ( empty( $rw['is_retrans'] ) ) {
+					continue;
+				}
 				foreach ( array_keys( $rw['need_hashes'] ) as $nh ) {
 					++$rawPairCount;
-					if ( $rw['is_retrans'] ) {
-						if ( ! isset( $retransNeed[ $lang ][ $nh ] ) ) {
-							$retransNeed[ $lang ][ $nh ] = array( 'posts' => array(), 'force' => false );
-						}
-						$retransNeed[ $lang ][ $nh ]['posts'][ $pid ] = true;
-						if ( $rw['force_locked'] ) {
-							$retransNeed[ $lang ][ $nh ]['force'] = true;
-						}
-					} else {
-						if ( ! isset( $normalNeed[ $nh ] ) ) {
-							$normalNeed[ $nh ] = array( 'langs' => array(), 'posts' => array() );
-						}
-						$normalNeed[ $nh ]['langs'][ $lang ] = true;
-						$normalNeed[ $nh ]['posts'][ $pid ]  = true;
+					if ( ! isset( $retransNeed[ $lang ][ $nh ] ) ) {
+						$retransNeed[ $lang ][ $nh ] = array( 'posts' => array(), 'force' => false );
 					}
+					$retransNeed[ $lang ][ $nh ]['posts'][ $pid ] = true;
+					if ( ! empty( $rw['force_locked'] ) ) {
+						$retransNeed[ $lang ][ $nh ]['force'] = true;
+					}
+				}
+			}
+		}
+		foreach ( $rowWork as $pid => $langMap ) {
+			foreach ( $langMap as $lang => $rw ) {
+				if ( ! empty( $rw['is_retrans'] ) ) {
+					continue;
+				}
+				foreach ( array_keys( $rw['need_hashes'] ) as $nh ) {
+					++$rawPairCount;
+					if ( isset( $retransNeed[ $lang ][ $nh ] ) ) {
+						// Already scheduled in `retransNeed` for this `(lang, seg_hash)` — reuse that single LLM call!
+						$retransNeed[ $lang ][ $nh ]['posts'][ $pid ] = true;
+						continue;
+					}
+					if ( ! isset( $normalNeed[ $nh ] ) ) {
+						$normalNeed[ $nh ] = array( 'langs' => array(), 'posts' => array() );
+					}
+					$normalNeed[ $nh ]['langs'][ $lang ] = true;
+					$normalNeed[ $nh ]['posts'][ $pid ]  = true;
 				}
 			}
 		}
@@ -873,26 +910,23 @@ final class Pipeline {
 		$runError  = null;
 
 		if ( ! empty( $units ) ) {
-			$onUnitDone = static function ( int $ui, array $byLang, array $unit ) use ( &$accumNormal, &$accumForce, $unitMeta, $allSegMeta ): void {
+			$onUnitDone = static function ( int $ui, array $byLang, array $unit ) use ( &$accum, $unitMeta, $allSegMeta ): void {
 				$uForce = $unitMeta[ $ui ]['force_hashes'] ?? array();
 				foreach ( $byLang as $lang => $hashMap ) {
 					foreach ( $hashMap as $h => $tr ) {
 						if ( ! isset( $allSegMeta[ $h ] ) ) {
 							continue;
 						}
-						$m   = $allSegMeta[ $h ];
-						$rec = array(
+						$m                   = $allSegMeta[ $h ];
+						$force               = ! empty( $uForce[ $h ] ) || ! empty( $accum[ $lang ][ $h ]['force'] );
+						$accum[ $lang ][ $h ] = array(
 							'seg_hash'   => $h,
 							'ctx'        => $m['ctx'],
 							'source'     => $m['source'],
 							'translated' => $tr,
 							'post_id'    => $m['post_id'],
+							'force'      => $force,
 						);
-						if ( ! empty( $uForce[ $h ] ) ) {
-							$accumForce[ $lang ][ $h ] = $rec;
-						} else {
-							$accumNormal[ $lang ][ $h ] = $rec;
-						}
 					}
 				}
 			};
@@ -939,15 +973,34 @@ final class Pipeline {
 		}
 
 		// 7. Save grouped by `post_id` (`compileSnapshots = false`) so every segment keeps accurate post_id attribution
-		//    for same-post TM hints & Admin Studio, then compile `global.php` ONCE per dirty language.
+		//    for same-post TM hints & Admin Studio, with strictly ONE upsert per `(lang, seg_hash)`, then compile
+		//    `global.php` ONCE per dirty language.
 		$persistedHashes = array(); // [lang][seg_hash] => true
 		$compiledLangs   = array();
-		$langsToSave     = array_values( array_unique( array_merge( array_keys( $accumNormal ), array_keys( $accumForce ) ) ) );
 
-		foreach ( $langsToSave as $lang ) {
-			$didSave = false;
-			if ( ! empty( $accumNormal[ $lang ] ) ) {
-				foreach ( self::groupItemsByPostId( array_values( $accumNormal[ $lang ] ) ) as $savePid => $postItems ) {
+		foreach ( $accum as $lang => $byHash ) {
+			if ( empty( $byHash ) ) {
+				continue;
+			}
+			$didSave    = false;
+			$normalList = array();
+			$forceList  = array();
+			foreach ( $byHash as $rec ) {
+				$item = array(
+					'seg_hash'   => $rec['seg_hash'],
+					'ctx'        => $rec['ctx'],
+					'source'     => $rec['source'],
+					'translated' => $rec['translated'],
+					'post_id'    => $rec['post_id'],
+				);
+				if ( ! empty( $rec['force'] ) ) {
+					$forceList[] = $item;
+				} else {
+					$normalList[] = $item;
+				}
+			}
+			if ( ! empty( $normalList ) ) {
+				foreach ( self::groupItemsByPostId( $normalList ) as $savePid => $postItems ) {
 					$saveRes = BundleStore::saveSegments( $lang, $postItems, (int) $savePid, 1, false, false );
 					if ( (int) ( $saveRes['saved'] ?? 0 ) > 0 ) {
 						$didSave = true;
@@ -957,8 +1010,8 @@ final class Pipeline {
 					}
 				}
 			}
-			if ( ! empty( $accumForce[ $lang ] ) ) {
-				foreach ( self::groupItemsByPostId( array_values( $accumForce[ $lang ] ) ) as $savePid => $postItems ) {
+			if ( ! empty( $forceList ) ) {
+				foreach ( self::groupItemsByPostId( $forceList ) as $savePid => $postItems ) {
 					$saveRes = BundleStore::saveSegments( $lang, $postItems, (int) $savePid, 1, true, false );
 					if ( (int) ( $saveRes['saved'] ?? 0 ) > 0 ) {
 						$didSave = true;
@@ -1011,7 +1064,7 @@ final class Pipeline {
 					if ( isset( $uRepSet[ $uh ] ) ) {
 						$hashRepaired[ $ul ][ $uh ] = true;
 					}
-					if ( ! isset( $uTrans[ $uh ] ) ) {
+					if ( ! isset( $uTrans[ $uh ] ) && ! isset( $persistedHashes[ $ul ][ $uh ] ) ) {
 						if ( $isBud ) {
 							$hashBudget[ $ul ][ $uh ] = true;
 						} elseif ( '' !== $uErr ) {
@@ -1092,12 +1145,7 @@ final class Pipeline {
 				$retransOk    = ! $isRetr || ( 0 === $rejectedForRow && $savedForRow >= $minRewrite );
 
 				if ( $isComplete && $retransOk ) {
-					$wpdb->update(
-						$qTbl,
-						array( 'status' => 'done', 'last_error' => null, 'updated_at' => current_time( 'mysql' ) ),
-						array( 'id' => $qid )
-					);
-					QueueWorker::resetPendingCache();
+					QueueWorker::markPostLangDone( $pid, $lang, $isRetr );
 					++$processed;
 					$details[] = array(
 						'post_id'      => $pid,
@@ -1330,17 +1378,16 @@ final class Pipeline {
 					)
 				);
 			} else {
-				$bundles[ $pid ] = DomExtractor::extractBundle(
-					$pid,
-					'',
-					$langs,
-					'',
-					true,
-					array(
-						'fetch_source' => 'failed',
-						'fetch_ok'     => false,
-						'fetch_error'  => (string) ( $lastError[ $pid ] ?? 'Source HTML fetch failed.' ),
-					)
+				$rawErr          = (string) ( $lastError[ $pid ] ?? 'Source HTML fetch failed.' );
+				$bundles[ $pid ] = array(
+					'post_id'         => $pid,
+					'fetch_ok'        => false,
+					'fetch_source'    => 'failed',
+					'fetch_http_code' => 0,
+					'fetch_error'     => false === strpos( $rawErr, 'local_fallback' ) ? ( $rawErr . '; local_fallback refused' ) : $rawErr,
+					'segment_count'   => 0,
+					'segments'        => array(),
+					'lang_status'     => array(),
 				);
 			}
 		}
@@ -1400,10 +1447,25 @@ final class Pipeline {
 		$qTbl         = $wpdb->prefix . 'evot_queue';
 		$placeholders = implode( ',', array_fill( 0, count( $queryLangs ), '%s' ) );
 		$fetchCap     = min( 200, max( 40, $limit * count( $queryLangs ) * 4 ) );
-		$args         = array_merge( $queryLangs, array( $fetchCap ) );
-		$rows         = $wpdb->get_results(
+		$skipIds      = array();
+		foreach ( array_keys( $skipPids ) as $spid ) {
+			$spid = (int) $spid;
+			if ( $spid > 0 ) {
+				$skipIds[] = $spid;
+			}
+		}
+		$whereSkip = '';
+		$skipArgs  = array();
+		if ( ! empty( $skipIds ) ) {
+			$sqlSkip   = array_slice( $skipIds, 0, 5000 );
+			$skipPh    = implode( ',', array_fill( 0, count( $sqlSkip ), '%d' ) );
+			$whereSkip = " AND post_id NOT IN ({$skipPh})";
+			$skipArgs  = $sqlSkip;
+		}
+		$args = array_merge( $queryLangs, $skipArgs, array( $fetchCap ) );
+		$rows = $wpdb->get_results(
 			$wpdb->prepare(
-				"SELECT * FROM {$qTbl} WHERE status IN ('pending','failed') AND attempts < 3 AND lang IN ({$placeholders}) ORDER BY (reason = 'scheduled_prefetch') ASC, (status = 'failed') ASC, updated_at ASC LIMIT %d",
+				"SELECT * FROM {$qTbl} WHERE status IN ('pending','failed') AND attempts < 3 AND lang IN ({$placeholders}){$whereSkip} ORDER BY (reason = 'scheduled_prefetch') ASC, (status = 'failed') ASC, updated_at ASC LIMIT %d",
 				...$args
 			),
 			ARRAY_A

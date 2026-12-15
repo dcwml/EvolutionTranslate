@@ -29,6 +29,21 @@ final class QueueWorker {
 	private static $pendingPostCountCache = null;
 
 	/**
+	 * Per-request memoized published-only pending distinct-post count (excludes `scheduled_prefetch`).
+	 *
+	 * @var int|null
+	 */
+	private static $publishedPendingPostCountCache = null;
+
+	/**
+	 * Per-request guard for posts that just transitioned `future -> publish` so an immediately following
+	 * `save_post:99` ("Publish immediately") never undoes the full-page publish enqueue via local coverage recalc.
+	 *
+	 * @var array<int,bool>
+	 */
+	private static $justPublishedFromFuture = array();
+
+	/**
 	 * Register post save listener, lifecycle cleanup hooks, theme template watcher & background cron schedule.
 	 */
 	public static function boot(): void {
@@ -410,11 +425,12 @@ final class QueueWorker {
 	/**
 	 * Detect new or genuinely modified posts and enqueue target languages cleanly.
 	 *
-	 * @param int      $post_id Post ID.
-	 * @param \WP_Post $post    Post object.
-	 * @param bool     $update  Whether this is an update.
+	 * @param int      $post_id          Post ID.
+	 * @param \WP_Post $post             Post object.
+	 * @param bool     $update           Whether this is an update.
+	 * @param bool     $forceFullEnqueue Bypass `recalcPostCoverageLocal()` and unconditionally enqueue all active target languages (used on `future -> publish`).
 	 */
-	public static function onSavePost( int $post_id, $post, bool $update ): void {
+	public static function onSavePost( int $post_id, $post, bool $update, bool $forceFullEnqueue = false ): void {
 		if ( wp_is_post_revision( $post_id ) || wp_is_post_autosave( $post_id ) ) {
 			return;
 		}
@@ -441,32 +457,41 @@ final class QueueWorker {
 		$localFp       = $fps['local'];
 		$prevHash      = (string) get_post_meta( $post_id, '_evot_content_hash', true );
 		$prevLocalHash = (string) get_post_meta( $post_id, '_evot_local_content_hash', true );
+		$fromFuture    = $forceFullEnqueue || ! empty( self::$justPublishedFromFuture[ $post_id ] );
 
-		// Zero wasted work if content + SEO meta haven't changed!
-		if ( '' !== $prevHash && hash_equals( $prevHash, $fingerprint ) ) {
+		// Zero wasted work if content + SEO meta haven't changed (unless forced by `future -> publish`)!
+		if ( ! $forceFullEnqueue && '' !== $prevHash && hash_equals( $prevHash, $fingerprint ) ) {
 			return;
 		}
 
 		update_post_meta( $post_id, '_evot_content_hash', $fingerprint );
 		update_post_meta( $post_id, '_evot_local_content_hash', $localFp );
 
-		// Only run local coverage recalc when core local-renderable fields changed; if ONLY non-local fields
-		// (e.g. `post_excerpt`, `_elementor_data`, or custom `evot_post_fingerprint_meta_keys`) changed, enqueue
-		// directly so local HTML cannot falsely report `dirty_count === 0` and swallow the edit!
-		$onlyNonLocalChanged = ( '' !== $prevLocalHash && hash_equals( $prevLocalHash, $localFp ) );
-		$langStatus          = $onlyNonLocalChanged ? array() : DomExtractor::recalcPostCoverageLocal( $post );
-		$dirtyLangs = array();
-		$cleanLangs = array();
-		if ( ! empty( $langStatus ) ) {
-			foreach ( $langStatus as $lc => $st ) {
-				if ( (int) ( $st['dirty_count'] ?? 0 ) > 0 ) {
-					$dirtyLangs[] = (string) $lc;
-				} elseif ( (int) ( $st['total'] ?? 0 ) > 0 ) {
-					$cleanLangs[] = (string) $lc;
-				}
-			}
-		} else {
+		// On `future -> publish` (and any same-request follow-up `save_post:99` from "Publish immediately"),
+		// bypass `recalcPostCoverageLocal()` so partial local HTML never writes fake 100% coverage or skips
+		// the full-page fetch needed for theme chrome + accurate `_evot_last_total_segments` baseline!
+		if ( $fromFuture ) {
 			$dirtyLangs = Options::targetLangs();
+			$cleanLangs = array();
+		} else {
+			// Only run local coverage recalc when core local-renderable fields changed; if ONLY non-local fields
+			// (e.g. `post_excerpt`, `_elementor_data`, or custom `evot_post_fingerprint_meta_keys`) changed, enqueue
+			// directly so local HTML cannot falsely report `dirty_count === 0` and swallow the edit!
+			$onlyNonLocalChanged = ( '' !== $prevLocalHash && hash_equals( $prevLocalHash, $localFp ) );
+			$langStatus          = $onlyNonLocalChanged ? array() : DomExtractor::recalcPostCoverageLocal( $post );
+			$dirtyLangs          = array();
+			$cleanLangs          = array();
+			if ( ! empty( $langStatus ) ) {
+				foreach ( $langStatus as $lc => $st ) {
+					if ( (int) ( $st['dirty_count'] ?? 0 ) > 0 ) {
+						$dirtyLangs[] = (string) $lc;
+					} elseif ( (int) ( $st['total'] ?? 0 ) > 0 ) {
+						$cleanLangs[] = (string) $lc;
+					}
+				}
+			} else {
+				$dirtyLangs = Options::targetLangs();
+			}
 		}
 
 		// Self-heal stale pending queue rows if an author reverted an edit back to 100% translated copy.
@@ -477,7 +502,7 @@ final class QueueWorker {
 			}
 		}
 
-		$reason = '' === $prevHash ? 'publish' : 'modified';
+		$reason = ( '' === $prevHash || $fromFuture ) ? 'publish' : 'modified';
 		if ( ! empty( $dirtyLangs ) ) {
 			self::enqueuePost( $post_id, $dirtyLangs, $reason, $fingerprint );
 			self::scheduleCron();
@@ -485,7 +510,7 @@ final class QueueWorker {
 			if ( class_exists( __NAMESPACE__ . '\\Notifier' ) ) {
 				Notifier::onContentQueued( $post_id, $reason );
 			}
-		} elseif ( $clearedClean && self::countPendingPosts( true ) === 0 && class_exists( __NAMESPACE__ . '\\Notifier' ) ) {
+		} elseif ( $clearedClean && self::countPublishedPendingPosts( true ) === 0 && class_exists( __NAMESPACE__ . '\\Notifier' ) ) {
 			Notifier::onQueueDrained();
 		}
 	}
@@ -493,7 +518,9 @@ final class QueueWorker {
 	/**
 	 * Handle post lifecycle transitions:
 	 *  - `-> future`: enqueue lowest-priority `scheduled_prefetch` (C5).
-	 *  - `future -> publish`: hand off to normal publish flow (since WP's `wp_publish_post()` skips `save_post`).
+	 *  - `future -> publish`: unconditionally enqueue all active target languages with `reason = 'publish'`
+	 *    bypassing `recalcPostCoverageLocal()` so a real full-page fetch runs (WP's `wp_publish_post()` skips `save_post`,
+	 *    and manual "Publish immediately" fires `save_post:99` right after).
 	 *  - `publish|future -> draft/private/trash/...`: purge pending queue rows so ghost alerts never fire.
 	 *
 	 * @param string $new_status New post status.
@@ -507,6 +534,7 @@ final class QueueWorker {
 		$pid = (int) $post->ID;
 
 		if ( 'future' === $new_status ) {
+			unset( self::$justPublishedFromFuture[ $pid ] );
 			if ( 'publish' === $old_status ) {
 				self::purgePostFromQueue( $pid );
 			}
@@ -517,12 +545,16 @@ final class QueueWorker {
 		if ( 'publish' === $new_status && 'future' === $old_status ) {
 			if ( function_exists( 'update_post_meta' ) ) {
 				update_post_meta( $pid, '_evot_prefetch_hash', '' );
+				update_post_meta( $pid, '_evot_content_hash', '' );
+				update_post_meta( $pid, '_evot_local_content_hash', '' );
 			}
-			self::onSavePost( $pid, $post, true );
+			self::$justPublishedFromFuture[ $pid ] = true;
+			self::onSavePost( $pid, $post, true, true );
 			return;
 		}
 
 		if ( in_array( $old_status, array( 'publish', 'future' ), true ) && ! in_array( $new_status, array( 'publish', 'future' ), true ) ) {
+			unset( self::$justPublishedFromFuture[ $pid ] );
 			self::purgePostFromQueue( $pid );
 			if ( 'future' === $old_status && function_exists( 'update_post_meta' ) ) {
 				update_post_meta( $pid, '_evot_prefetch_hash', '' );
@@ -545,45 +577,56 @@ final class QueueWorker {
 				$post_id
 			)
 		);
-		self::$pendingPostCountCache = null;
+		self::$pendingPostCountCache          = null;
+		self::$publishedPendingPostCountCache = null;
 		return $deleted;
 	}
 
 	/**
-	 * Reset per-request memoized pending distinct-post count.
+	 * Reset per-request memoized pending distinct-post counts.
 	 */
 	public static function resetPendingCache(): void {
-		self::$pendingPostCountCache = null;
+		self::$pendingPostCountCache          = null;
+		self::$publishedPendingPostCountCache = null;
 	}
 
 	/**
 	 * Mark an active queue row for `(post_id, lang)` as `done` and reset pending cache.
 	 *
+	 * By default (`$allowRetranslate === false`), rows queued with `reason IN ('retranslate', 'retranslate_all')`
+	 * are protected so `/work`, `/batches`, and `onSavePost` self-healing never swallow explicit retranslate jobs.
+	 *
+	 * @param int    $post_id          Post ID.
+	 * @param string $lang             Target language code.
+	 * @param bool   $allowRetranslate Allow completing `retranslate` / `retranslate_all` rows when true.
 	 * @return int Number of affected rows.
 	 */
-	public static function markPostLangDone( int $post_id, string $lang ): int {
+	public static function markPostLangDone( int $post_id, string $lang, bool $allowRetranslate = false ): int {
 		global $wpdb;
 		$lang = sanitize_key( $lang );
 		if ( $post_id <= 0 || '' === $lang || ! is_object( $wpdb ) ) {
 			return 0;
 		}
-		$qTbl    = $wpdb->prefix . 'evot_queue';
-		$updated = (int) $wpdb->query(
+		$qTbl        = $wpdb->prefix . 'evot_queue';
+		$reasonGuard = $allowRetranslate ? '' : " AND reason NOT IN ('retranslate','retranslate_all')";
+		$updated     = (int) $wpdb->query(
 			$wpdb->prepare(
-				"UPDATE {$qTbl} SET status = 'done', last_error = NULL, updated_at = %s WHERE post_id = %d AND lang = %s AND status IN ('pending','failed','processing')",
+				"UPDATE {$qTbl} SET status = 'done', last_error = NULL, updated_at = %s WHERE post_id = %d AND lang = %s AND status IN ('pending','failed','processing'){$reasonGuard}",
 				current_time( 'mysql' ),
 				$post_id,
 				$lang
 			)
 		);
 		if ( $updated > 0 ) {
-			self::$pendingPostCountCache = null;
+			self::$pendingPostCountCache          = null;
+			self::$publishedPendingPostCountCache = null;
 		}
 		return $updated;
 	}
 
 	/**
-	 * Fast distinct-post count of pending/failed queue jobs (memoized per request for WP Admin Bar).
+	 * Fast distinct-post count of pending/failed queue jobs (memoized per request).
+	 * Includes `future` posts with `reason = 'scheduled_prefetch'` for queue-draining loops.
 	 *
 	 * @param bool $fresh Bypass per-request static memoization when true.
 	 */
@@ -611,17 +654,47 @@ final class QueueWorker {
 	}
 
 	/**
+	 * Fast distinct-post count of PUBLISHED pending/failed queue jobs (excludes `scheduled_prefetch` future posts).
+	 * Used by `Notifier` alerts and Admin Bar badges so unpublished scheduled posts never nag site owners.
+	 *
+	 * @param bool $fresh Bypass per-request static memoization when true.
+	 */
+	public static function countPublishedPendingPosts( bool $fresh = false ): int {
+		if ( ! $fresh && null !== self::$publishedPendingPostCountCache ) {
+			return self::$publishedPendingPostCountCache;
+		}
+		$activeLangs = Options::targetLangs();
+		if ( empty( $activeLangs ) ) {
+			self::$publishedPendingPostCountCache = 0;
+			return 0;
+		}
+		global $wpdb;
+		if ( ! is_object( $wpdb ) ) {
+			return 0;
+		}
+		$qTbl         = $wpdb->prefix . 'evot_queue';
+		$pTbl         = $wpdb->posts;
+		$activeLangs  = array_values( $activeLangs );
+		$placeholders = implode( ',', array_fill( 0, count( $activeLangs ), '%s' ) );
+		$sql          = "SELECT COUNT(DISTINCT q.post_id) FROM {$qTbl} q INNER JOIN {$pTbl} p ON p.ID = q.post_id WHERE q.status IN ('pending','failed') AND q.attempts < 3 AND p.post_status = 'publish' AND q.reason <> 'scheduled_prefetch' AND q.lang IN ({$placeholders})";
+		$cnt          = (int) $wpdb->get_var( $wpdb->prepare( $sql, ...$activeLangs ) );
+		self::$publishedPendingPostCountCache = max( 0, $cnt );
+		return self::$publishedPendingPostCountCache;
+	}
+
+	/**
 	 * Millisecond-fast pending incremental queue summary grouped by `post_id` (no DOM scan).
 	 * Used by `GET /queue/pending`, `Notifier` email digests, and Mode A incremental prompts.
 	 *
-	 * Computes true totals (`pending_posts`, `pending_jobs`, `digest_hash`) across all published pending rows
+	 * Computes true totals (`pending_posts`, `pending_jobs`, `digest_hash`) across all pending rows
 	 * while bounding `items` payload and `get_permalink()` calls strictly to `$limit`, and reports
 	 * `exhausted_failed` (`attempts >= 3`) separately so permanently failed rows never trigger phantom alerts.
 	 *
-	 * @param int $limit Maximum distinct posts to include in `items`.
+	 * @param int  $limit            Maximum distinct posts to include in `items`.
+	 * @param bool $includeScheduled Whether to include `future` `scheduled_prefetch` rows (false for Notifier alert emails).
 	 * @return array<string,mixed>
 	 */
-	public static function getPendingSummary( int $limit = 100 ): array {
+	public static function getPendingSummary( int $limit = 100, bool $includeScheduled = true ): array {
 		global $wpdb;
 		$limit       = max( 1, min( 500, $limit ) );
 		$activeLangs = Options::targetLangs();
@@ -661,6 +734,9 @@ final class QueueWorker {
 				$ghostIds[ $pid ] = true;
 				continue;
 			}
+			if ( ! $includeScheduled && ( $isScheduled || 'scheduled_prefetch' === $rowReason ) ) {
+				continue;
+			}
 
 			if ( in_array( (string) ( $row['status'] ?? '' ), array( 'pending', 'failed' ), true ) && (int) ( $row['attempts'] ?? 0 ) >= 3 ) {
 				++$exhaustedFailed;
@@ -675,23 +751,26 @@ final class QueueWorker {
 				++$totalJobs;
 			}
 
+			$effReason = '' !== $rowReason ? $rowReason : 'modified';
 			if ( ! isset( $grouped[ $pid ] ) && count( $grouped ) < $limit ) {
 				$grouped[ $pid ] = array(
-					'post_id'     => $pid,
-					'post_type'   => (string) ( $row['post_type'] ?? 'post' ),
-					'post_status' => $postStatus,
-					'title'       => (string) ( $row['post_title'] ?? '' ),
-					'url'         => (string) get_permalink( $pid ),
-					'reason'      => '' !== $rowReason ? $rowReason : 'modified',
-					'updated_at'  => (string) ( $row['updated_at'] ?? '' ),
-					'langs'       => array(),
-					'coverages'   => array(),
+					'post_id'         => $pid,
+					'post_type'       => (string) ( $row['post_type'] ?? 'post' ),
+					'post_status'     => $postStatus,
+					'title'           => (string) ( $row['post_title'] ?? '' ),
+					'url'             => (string) get_permalink( $pid ),
+					'reason'          => $effReason,
+					'reasons_by_lang' => array(),
+					'updated_at'      => (string) ( $row['updated_at'] ?? '' ),
+					'langs'           => array(),
+					'coverages'       => array(),
 				);
 			}
 
 			if ( isset( $grouped[ $pid ] ) && ! in_array( $lang, $grouped[ $pid ]['langs'], true ) ) {
-				$grouped[ $pid ]['langs'][]            = $lang;
-				$grouped[ $pid ]['coverages'][ $lang ] = BundleStore::getCoverage( $lang, $pid );
+				$grouped[ $pid ]['langs'][]                  = $lang;
+				$grouped[ $pid ]['reasons_by_lang'][ $lang ] = $effReason;
+				$grouped[ $pid ]['coverages'][ $lang ]       = BundleStore::getCoverage( $lang, $pid );
 			}
 		}
 
@@ -758,7 +837,8 @@ final class QueueWorker {
 				++$added;
 			}
 		}
-		self::$pendingPostCountCache = null;
+		self::$pendingPostCountCache          = null;
+		self::$publishedPendingPostCountCache = null;
 		return $added;
 	}
 

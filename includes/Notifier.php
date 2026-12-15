@@ -81,7 +81,7 @@ final class Notifier {
 	 * Called by `QueueWorker::onSavePost()` whenever published content queues dirty languages.
 	 */
 	public static function onContentQueued( int $post_id, string $reason = 'modified' ): void {
-		if ( $post_id <= 0 ) {
+		if ( $post_id <= 0 || 'scheduled_prefetch' === $reason ) {
 			return;
 		}
 		$mode = (string) Options::get( 'notify_mode', 'daily' );
@@ -170,7 +170,9 @@ final class Notifier {
 			return array( 'ok' => true, 'sent' => false, 'reason' => 'notify_disabled' );
 		}
 
-		$summary      = is_array( $mockSummary ) ? $mockSummary : QueueWorker::getPendingSummary( 100 );
+		$summary = is_array( $mockSummary )
+			? self::filterScheduledFromSummary( $mockSummary )
+			: QueueWorker::getPendingSummary( 100, false );
 		$pendingPosts = (int) ( $summary['pending_posts'] ?? 0 );
 		if ( $pendingPosts <= 0 ) {
 			self::onQueueDrained();
@@ -245,7 +247,7 @@ final class Notifier {
 			'off'          => '已关闭自动邮件提醒',
 		);
 		$modeText   = $modeLabels[ $mode ] ?? $mode;
-		$summary    = QueueWorker::getPendingSummary( 10 );
+		$summary    = QueueWorker::getPendingSummary( 10, false );
 		$pendingCnt = (int) ( $summary['pending_posts'] ?? 0 );
 		$adminUrl   = function_exists( 'admin_url' ) ? admin_url( 'admin.php?page=evolution-translate&tab=takeover' ) : home_url( '/wp-admin/' );
 
@@ -305,7 +307,18 @@ final class Notifier {
 				continue;
 			}
 			++$shown;
-			$reasonLabel = 'publish' === (string) ( $it['reason'] ?? '' ) ? '新发布' : ( 'backfill' === (string) ( $it['reason'] ?? '' ) ? '存量补齐' : '已修改' );
+			$itReason = (string) ( $it['reason'] ?? '' );
+			if ( 'publish' === $itReason ) {
+				$reasonLabel = '新发布';
+			} elseif ( 'backfill' === $itReason ) {
+				$reasonLabel = '存量补齐';
+			} elseif ( 'retranslate' === $itReason || 'retranslate_all' === $itReason ) {
+				$reasonLabel = '语调重翻';
+			} elseif ( 'theme_changed' === $itReason ) {
+				$reasonLabel = '模板变更';
+			} else {
+				$reasonLabel = '已修改';
+			}
 			$langsUpper  = array_map( 'strtoupper', (array) ( $it['langs'] ?? array() ) );
 			$rawTitle    = trim( (string) ( $it['title'] ?? '' ) );
 			$itemTitle   = '' !== $rawTitle ? $rawTitle : ( 'Untitled #' . $pid );
@@ -324,10 +337,13 @@ final class Notifier {
 		// Security: NEVER include X-EvolutionTranslate-Key in plaintext emails.
 		$idListText = ! empty( $postIds ) ? implode( ', ', array_slice( $postIds, 0, 20 ) ) : '待翻列表';
 		$prompt     = sprintf(
-			'请使用已保存的本站 X-EvolutionTranslate-Key（或从 WP 后台 EvoTranslate -> AI 接管页获取），调用 %s/queue/pending 拉取当前 %d 篇新增/修改内容（post_id: %s）的待补翻脏段落，按母语买手语义精翻并 POST %s/push 永久锁定（status=2），随后自动刷新对应 URL 缓存。',
+			'请使用已保存的本站 X-EvolutionTranslate-Key（或从 WP 后台 EvoTranslate -> AI 接管页获取），先调用 GET %s/queue/pending 确认当前 %d 篇新增/修改内容（post_id: %s），再循环调用 GET %s/work?lang=all&max_items=300&lease=1 领取去重精简待译包，按母语买手语义精翻后 POST %s/work/submit 永久锁定（status=2）并自动刷新对应 URL 缓存（若旧站不支持 /work 则回退 GET %s/batches 与 POST %s/push）。',
 			$restBase,
 			$pendingPosts,
 			$idListText,
+			$restBase,
+			$restBase,
+			$restBase,
 			$restBase
 		);
 
@@ -410,10 +426,13 @@ final class Notifier {
 		}
 
 		$aiPrompt = sprintf(
-			'请使用已保存的本站 X-EvolutionTranslate-Key（绝不在邮件中暴露明文密钥），调用 %s/queue/pending 拉取 EvolutionTranslate v%s 升级体检发现的 %d 篇待补翻页面，按母语买手语义精翻并 POST %s/push 永久锁定（status=2），随后按返回的 purged_urls 刷新缓存。',
+			'请使用已保存的本站 X-EvolutionTranslate-Key（绝不在邮件中暴露明文密钥），先调用 GET %s/queue/pending 确认 EvolutionTranslate v%s 升级体检发现的 %d 篇待补翻页面，再循环调用 GET %s/work?lang=all&max_items=300&lease=1 领取精简待译包，按母语买手语义精翻后 POST %s/work/submit（加 "urls":1 获取 purged_urls）永久锁定（status=2）并刷新缓存（若旧站不支持 /work 则回退 GET %s/batches 与 POST %s/push）。',
 			$restBase,
 			$toVer,
 			max( 1, $classAPages ),
+			$restBase,
+			$restBase,
+			$restBase,
 			$restBase
 		);
 
@@ -456,6 +475,42 @@ final class Notifier {
 			'subject'    => $subject,
 			'html'       => $html,
 		);
+	}
+
+	/**
+	 * Exclude unpublished `future` / `scheduled_prefetch` items from a pending summary before emailing admins.
+	 *
+	 * @param array<string,mixed> $summary Summary payload.
+	 * @return array<string,mixed>
+	 */
+	private static function filterScheduledFromSummary( array $summary ): array {
+		$items = isset( $summary['items'] ) && is_array( $summary['items'] ) ? $summary['items'] : array();
+		if ( empty( $items ) ) {
+			return $summary;
+		}
+		$kept         = array();
+		$droppedPosts = 0;
+		$droppedJobs  = 0;
+		foreach ( $items as $it ) {
+			$reason = (string) ( $it['reason'] ?? '' );
+			$status = (string) ( $it['post_status'] ?? '' );
+			if ( 'scheduled_prefetch' === $reason || 'future' === $status ) {
+				++$droppedPosts;
+				$droppedJobs += is_array( $it['langs'] ?? null ) ? count( $it['langs'] ) : 0;
+				continue;
+			}
+			$kept[] = $it;
+		}
+		if ( 0 === $droppedPosts ) {
+			return $summary;
+		}
+		$summary['items']         = $kept;
+		$summary['pending_posts'] = max( 0, (int) ( $summary['pending_posts'] ?? count( $items ) ) - $droppedPosts );
+		$summary['pending_jobs']  = max( 0, (int) ( $summary['pending_jobs'] ?? 0 ) - $droppedJobs );
+		if ( empty( $kept ) && 0 === $summary['pending_posts'] ) {
+			$summary['digest_hash'] = sha1( 'empty' );
+		}
+		return $summary;
 	}
 
 	/**
