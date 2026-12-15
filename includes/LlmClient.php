@@ -1496,7 +1496,13 @@ final class LlmClient {
 				++$stats['throttled'];
 				$conc                 = max( 1, intdiv( $conc, 2 ) );
 				$stats['concurrency'] = $conc;
-				self::backoffSleep( min( 8000000, $transient * ( 1 << min( 3, $stats['throttled'] - 1 ) ) ) );
+				$sleepUs              = min( 8000000, $transient * ( 1 << min( 3, $stats['throttled'] - 1 ) ) );
+				if ( $deadline > 0 ) {
+					$nowAfter = null !== $clock ? (float) call_user_func( $clock ) : microtime( true );
+					$remUs    = (int) floor( ( $deadline - $nowAfter ) * 1000000 );
+					$sleepUs  = $remUs > 0 ? min( $sleepUs, $remUs ) : 0;
+				}
+				self::backoffSleep( $sleepUs );
 			}
 			$queue = array_merge( $retry, $queue );
 		}
@@ -1569,6 +1575,7 @@ final class LlmClient {
 					'code'     => (int) ( $r['code'] ?? 0 ),
 					'body'     => (string) ( $r['body'] ?? '' ),
 					'error'    => (string) ( $r['error'] ?? '' ),
+					'url'      => (string) ( $r['url'] ?? ( $h['url'] ?? '' ) ),
 					'no_retry' => ! empty( $r['no_retry'] ),
 				);
 			}
@@ -1590,13 +1597,16 @@ final class LlmClient {
 				$out[ $i ] = array( 'code' => 0, 'body' => '', 'error' => 'Blocked unsafe LLM endpoint URL (SSRF guard).', 'no_retry' => true );
 				continue;
 			}
-			$isGet   = 'GET' === strtoupper( (string) ( $h['type'] ?? 'POST' ) );
-			$verify  = array_key_exists( 'sslverify', $h ) ? (bool) $h['sslverify'] : true;
-			$caFile  = ( defined( 'ABSPATH' ) && defined( 'WPINC' ) ) ? ABSPATH . WPINC . '/certificates/ca-bundle.crt' : '';
-			$options = array(
+			$isGet     = 'GET' === strtoupper( (string) ( $h['type'] ?? 'POST' ) );
+			$isSafe    = ! empty( $h['safe_check'] );
+			$redirs    = ( $isGet && ! $isSafe ) ? max( 0, min( 2, (int) ( $h['redirection'] ?? 0 ) ) ) : 0;
+			$verify    = array_key_exists( 'sslverify', $h ) ? (bool) $h['sslverify'] : true;
+			$caFile    = ( defined( 'ABSPATH' ) && defined( 'WPINC' ) ) ? ABSPATH . WPINC . '/certificates/ca-bundle.crt' : '';
+			$options   = array(
 				'timeout'          => (float) ( $h['timeout'] ?? 90 ),
 				'connect_timeout'  => (float) ( $h['connect_timeout'] ?? 10 ),
-				'follow_redirects' => false,
+				'follow_redirects' => ( $redirs > 0 ),
+				'redirects'        => $redirs,
 				'verify'           => ( $verify && '' !== $caFile && is_file( $caFile ) ) ? $caFile : $verify,
 			);
 			if ( class_exists( '\WP_HTTP_Proxy' ) ) {
@@ -1631,10 +1641,12 @@ final class LlmClient {
 					$out[ $i ] = array( 'code' => 0, 'body' => '', 'error' => $r instanceof \Throwable ? $r->getMessage() : 'Concurrent request failed.' );
 					continue;
 				}
+				$finalUrl  = ( isset( $r->url ) && is_string( $r->url ) && '' !== trim( $r->url ) ) ? (string) $r->url : (string) $http[ $i ]['url'];
 				$out[ $i ] = array(
 					'code'  => (int) ( $r->status_code ?? 0 ),
 					'body'  => (string) ( $r->body ?? '' ),
 					'error' => '',
+					'url'   => $finalUrl,
 				);
 			}
 		}
@@ -1654,7 +1666,7 @@ final class LlmClient {
 			'headers' => (array) ( $h['headers'] ?? array() ),
 		);
 		if ( 'GET' === strtoupper( (string) ( $h['type'] ?? 'POST' ) ) ) {
-			$args['redirection'] = 0;
+			$args['redirection'] = empty( $h['safe_check'] ) ? max( 0, min( 2, (int) ( $h['redirection'] ?? 0 ) ) ) : 0;
 			if ( array_key_exists( 'sslverify', $h ) ) {
 				$args['sslverify'] = (bool) $h['sslverify'];
 			}
@@ -1665,12 +1677,22 @@ final class LlmClient {
 			$resp                = self::httpPost( (string) $h['url'], $args );
 		}
 		if ( null === $resp || is_wp_error( $resp ) ) {
-			return array( 'code' => 0, 'body' => '', 'error' => null === $resp ? 'HTTP API unavailable.' : (string) $resp->get_error_message() );
+			return array( 'code' => 0, 'body' => '', 'error' => null === $resp ? 'HTTP API unavailable.' : (string) $resp->get_error_message(), 'url' => (string) ( $h['url'] ?? '' ) );
+		}
+		$finalUrl = (string) ( $h['url'] ?? '' );
+		if ( is_array( $resp ) && isset( $resp['http_response'] ) && is_object( $resp['http_response'] ) && method_exists( $resp['http_response'], 'get_response_object' ) ) {
+			$ro = $resp['http_response']->get_response_object();
+			if ( is_object( $ro ) && isset( $ro->url ) && is_string( $ro->url ) && '' !== trim( $ro->url ) ) {
+				$finalUrl = (string) $ro->url;
+			}
+		} elseif ( is_array( $resp ) && isset( $resp['url'] ) && is_string( $resp['url'] ) && '' !== trim( $resp['url'] ) ) {
+			$finalUrl = (string) $resp['url'];
 		}
 		return array(
 			'code'  => (int) wp_remote_retrieve_response_code( $resp ),
 			'body'  => (string) wp_remote_retrieve_body( $resp ),
 			'error' => '',
+			'url'   => $finalUrl,
 		);
 	}
 

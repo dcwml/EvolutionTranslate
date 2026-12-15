@@ -30,9 +30,11 @@ namespace {
 			class Response {
 				public $status_code = 200;
 				public $body = "";
-				public function __construct( int $code = 200, string $body = "" ) {
+				public $url = "";
+				public function __construct( int $code = 200, string $body = "", string $url = "" ) {
 					$this->status_code = $code;
 					$this->body = $body;
+					$this->url = $url;
 				}
 			}
 			class Requests {
@@ -999,6 +1001,194 @@ namespace {
 		'v1.5.0 Pipeline updates coverage to 100% and purges cache per page'
 	);
 
+	// 6b. Finding #1 (TM defensive integrity check + exact lang need filter) & Finding #2 (per-post post_id attribution).
+	$engDb->queue    = array();
+	$engDb->segments = array();
+	$engDb->tm       = array();
+	BundleStore::flushCompiledSnapshots( '', true );
+	Options::patch( array( 'target_langs' => array( 'es', 'fr' ), 'multi_lang_requests' => 1 ) );
+
+	// Two scheduled posts (so local HTML is distinct regardless of whether C6 is merged yet) to verify per-post post_id attribution.
+	$attrPostA = (object) array(
+		'ID'           => 5151,
+		'post_status'  => 'future',
+		'post_type'    => 'post',
+		'post_title'   => 'Attribution Alpha',
+		'post_content' => '<p>Unique alpha prose for first post.</p><p>Crafted with <strong>walnut frame</strong> today.</p><p>Delivery in 15 days for model M308</p>',
+	);
+	$attrPostB = (object) array(
+		'ID'           => 5152,
+		'post_status'  => 'future',
+		'post_type'    => 'post',
+		'post_title'   => 'Attribution Beta',
+		'post_content' => '<p>Unique beta prose for second post.</p>',
+	);
+	$GLOBALS['_evot_mock_post_objects'][5151] = $attrPostA;
+	$GLOBALS['_evot_mock_post_objects'][5152] = $attrPostB;
+	$engDb->postsMap[5151]                    = array( 'post_status' => 'future', 'post_type' => 'post', 'post_title' => 'Attribution Alpha' );
+	$engDb->postsMap[5152]                    = array( 'post_status' => 'future', 'post_type' => 'post', 'post_title' => 'Attribution Beta' );
+	// Pre-translate the M308 line ONLY in `es` (so `es` does NOT need it, while `fr` DOES need it).
+	BundleStore::saveSegments(
+		'es',
+		array( array( 'ctx' => 'body', 'source' => 'Delivery in 15 days for model M308', 'translated' => 'Entrega manual bloqueada M308' ) ),
+		5151,
+		2,
+		true,
+		true
+	);
+	if ( property_exists( TranslationMemory::class, 'stubFillMap' ) ) {
+		TranslationMemory::$stubFillMap = array(
+			'es' => array(
+				'Delivery in 15 days for model M308'            => 'Entrega en 15 días para el modelo M308', // es is already clean -> MUST NOT be re-saved or counted!
+				'Crafted with <b1>walnut frame</b1> today.'     => 'Hecho con <b1>marco de nogal hoy.',      // broken <b1> tag -> MUST be rejected defensively!
+			),
+			'fr' => array(
+				'Delivery in 15 days for model M308'            => 'Livraison en 15 jours pour le modèle M308',
+				'Crafted with <b1>walnut frame</b1> today.'     => 'Fait avec <b1>cadre en noyer aujourd hui.', // broken <b1> tag -> rejected!
+			),
+		);
+	} else {
+		// Real TranslationMemory: seed skeleton donor for `fr` & `es` so `es` would match if not filtered!
+		BundleStore::saveSegments(
+			'es',
+			array( array( 'ctx' => 'body', 'source' => 'Delivery in 10 days for model M205', 'translated' => 'Entrega en 10 días para el modelo M205' ) ),
+			5000,
+			2,
+			true,
+			false
+		);
+		BundleStore::saveSegments(
+			'fr',
+			array( array( 'ctx' => 'body', 'source' => 'Delivery in 10 days for model M205', 'translated' => 'Livraison en 10 jours pour le modèle M205' ) ),
+			5000,
+			2,
+			true,
+			false
+		);
+	}
+	QueueWorker::enqueuePost( 5151, array( 'es', 'fr' ), 'scheduled_prefetch' );
+	QueueWorker::enqueuePost( 5152, array( 'es', 'fr' ), 'scheduled_prefetch' );
+
+	$attrLlmSeen = array();
+	LlmClient::setTransport(
+		static function ( array $reqs ) use ( &$attrLlmSeen ): array {
+			$out = array();
+			foreach ( $reqs as $i => $r ) {
+				$dec = json_decode( (string) $r['body'], true );
+				$usr = (string) ( $dec['messages'][1]['content'] ?? '' );
+				$pos = strpos( $usr, "Segments to localize (JSON):\n" );
+				$arr = false !== $pos ? json_decode( substr( $usr, $pos + strlen( "Segments to localize (JSON):\n" ) ), true ) : array();
+				$isMulti = false !== strpos( $usr, 'Target languages' );
+				$ans = array();
+				foreach ( (array) $arr as $seg ) {
+					$txt = (string) $seg['text'];
+					$attrLlmSeen[] = $txt;
+					if ( $isMulti ) {
+						$ans[ (string) $seg['id'] ] = array( 'es' => 'ES_' . $txt, 'fr' => 'FR_' . $txt );
+					} elseif ( false !== strpos( $usr, 'Target language code: fr' ) ) {
+						$ans[ (string) $seg['id'] ] = 'FR_' . $txt;
+					} else {
+						$ans[ (string) $seg['id'] ] = 'ES_' . $txt;
+					}
+				}
+				$out[ $i ] = array(
+					'code'  => 200,
+					'body'  => (string) wp_json_encode( array( 'choices' => array( array( 'message' => array( 'content' => wp_json_encode( $ans ) ) ) ) ) ),
+					'error' => '',
+				);
+			}
+			return $out;
+		}
+	);
+	$attrRes = Pipeline::run( array( 'max_pages' => 5, 'llm_concurrency' => 4, 'multi_lang' => true ) );
+	$pidForAlpha = 0;
+	$pidForBeta  = 0;
+	$hAlpha      = BundleStore::hash( 'Unique alpha prose for first post.' );
+	$hBeta       = BundleStore::hash( 'Unique beta prose for second post.' );
+	foreach ( $engDb->segments as $sRow ) {
+		if ( 'es' === $sRow['lang'] && $hAlpha === $sRow['seg_hash'] ) {
+			$pidForAlpha = (int) $sRow['post_id'];
+		}
+		if ( 'es' === $sRow['lang'] && $hBeta === $sRow['seg_hash'] ) {
+			$pidForBeta = (int) $sRow['post_id'];
+		}
+	}
+	evot_assert(
+		4 === (int) $attrRes['processed']
+		&& 1 === (int) $attrRes['stats']['tm_filled']
+		&& in_array( 'Crafted with <b1>walnut frame</b1> today.', $attrLlmSeen, true ),
+		'v1.5.0 Finding #1: TM fills only count/save needed (lang,hash) pairs (tm_filled=1 for fr only) and reject broken <b1> fills defensively'
+	);
+	evot_assert(
+		5151 === $pidForAlpha && 5152 === $pidForBeta && 2 === (int) $attrRes['stats']['snapshots_compiled'],
+		'v1.5.0 Finding #2: Pipeline attributes saved segments to each segment\'s true post_id while still compiling global.php once per lang'
+	);
+	if ( property_exists( TranslationMemory::class, 'stubFillMap' ) ) {
+		TranslationMemory::$stubFillMap = array();
+	}
+
+	// 6c. Finding #3 (GET redirection honored 0..2 + final URL returned; POST/safe_check strictly follow_redirects=false)
+	//     and Finding #5 (429 backoff sleep respects tick deadline).
+	LlmClient::setTransport( null );
+	$redirCaptured = array();
+	\WpOrg\Requests\Requests::$handler = static function ( array $requests ) use ( &$redirCaptured ): array {
+		$out = array();
+		foreach ( $requests as $k => $r ) {
+			$redirCaptured[] = array(
+				'type'             => $r['type'],
+				'follow_redirects' => $r['options']['follow_redirects'] ?? null,
+				'redirects'        => $r['options']['redirects'] ?? null,
+			);
+			$finalUrl  = ( 'GET' === $r['type'] && ! empty( $r['options']['follow_redirects'] ) ) ? 'https://www.example.com/canonical/' : $r['url'];
+			$out[ $k ] = new \WpOrg\Requests\Response( 200, '<html><body>OK</body></html>', $finalUrl );
+		}
+		return $out;
+	};
+	$rawGetRes = LlmClient::sendRaw(
+		array(
+			'loop' => array( 'url' => 'http://127.0.0.1/page/', 'headers' => array(), 'type' => 'GET', 'redirection' => 0 ),
+			'pub'  => array( 'url' => 'https://example.com/page', 'headers' => array(), 'type' => 'GET', 'redirection' => 5 ),
+			'llm'  => array( 'url' => 'https://api.deepseek.com/v1/chat/completions', 'headers' => array(), 'type' => 'POST', 'body' => '{}', 'redirection' => 2, 'safe_check' => true ),
+		),
+		4
+	);
+	\WpOrg\Requests\Requests::$handler = null;
+	evot_assert(
+		false === $redirCaptured[0]['follow_redirects'] && 0 === $redirCaptured[0]['redirects']
+		&& true === $redirCaptured[1]['follow_redirects'] && 2 === $redirCaptured[1]['redirects']
+		&& 'https://www.example.com/canonical/' === ( $rawGetRes['pub']['url'] ?? '' )
+		&& false === $redirCaptured[2]['follow_redirects'] && 0 === $redirCaptured[2]['redirects'],
+		'v1.5.0 Finding #3: sendRaw honors GET redirection (capped 0..2), returns final redirected URL, and locks POST/safe_check to 0 redirects'
+	);
+
+	// Finding #5: when 429 occurs right as deadline is reached, backoffSleep does NOT sleep past deadline.
+	$deadClock = 2000.0;
+	$GLOBALS['_evot_skip_retry_sleep'] = false; // Actually test real sleep is skipped when deadline already expired!
+	LlmClient::setTransport(
+		static function ( array $reqs ) use ( &$deadClock ): array {
+			$deadClock += 5.0; // Jump past deadline!
+			return array( array( 'code' => 429, 'body' => '{"error":{"message":"Rate limited"}}', 'error' => '' ) );
+		}
+	);
+	$tStart5 = microtime( true );
+	$deadRes = LlmClient::dispatchMany(
+		array( 'u1' => array( 'sys' => 'S', 'user' => 'U' ) ),
+		array(),
+		array(
+			'concurrency' => 2,
+			'deadline'    => 2003.0,
+			'clock'       => static function () use ( &$deadClock ): float {
+				return $deadClock;
+			},
+		)
+	);
+	$tElapsed5 = microtime( true ) - $tStart5;
+	$GLOBALS['_evot_skip_retry_sleep'] = true;
+	evot_assert(
+		$tElapsed5 < 0.4 && true === (bool) $deadRes['stats']['budget_stopped'] && 1 === (int) $deadRes['stats']['throttled'],
+		'v1.5.0 Finding #5: 429 backoff sleep is skipped when tick deadline is already reached'
+	);
+
 	// =========================================================================
 	// 7. Time-budget stop: partial persistence (zero wasted tokens, zero burned attempts)
 	//    vs unbounded WP-CLI mode
@@ -1008,10 +1198,18 @@ namespace {
 	BundleStore::flushCompiledSnapshots( '', true );
 	Options::patch( array( 'target_langs' => array( 'es' ), 'multi_lang_requests' => 1, 'tick_time_budget' => 10 ) );
 
-	// 45 segments -> 2 chunks (40 + 5).
+	// 45 segments -> 2 chunks (40 + 5). Letter-only unique words (no digits!) so real TranslationMemory
+	// never skeleton-autofills paragraphs 41..45 on the resume tick!
+	$budWords = array(
+		'alpha', 'bravo', 'charlie', 'delta', 'echo', 'foxtrot', 'golf', 'hotel', 'india', 'juliet',
+		'kilo', 'lima', 'mike', 'november', 'oscar', 'papa', 'quebec', 'romeo', 'sierra', 'tango',
+		'uniform', 'victor', 'whiskey', 'xray', 'yankee', 'zulu', 'amber', 'basalt', 'cedar', 'drift',
+		'ember', 'flint', 'granite', 'harbor', 'ivory', 'jasper', 'kelp', 'linen', 'marble', 'nickel',
+		'olive', 'pebble', 'quartz', 'redwood', 'slate',
+	);
 	$budLines = array();
-	for ( $bi = 1; $bi <= 45; $bi++ ) {
-		$budLines[] = '<p>Budget test paragraph number ' . $bi . ' with unique prose content.</p>';
+	foreach ( $budWords as $bw ) {
+		$budLines[] = '<p>Budget verification paragraph featuring ' . $bw . ' fabric weave details.</p>';
 	}
 	$budHtml                                = '<!doctype html><html><body>' . implode( '', $budLines ) . '</body></html>';
 	$GLOBALS['_evot_mock_http_body']        = $budHtml;

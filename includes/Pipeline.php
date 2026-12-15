@@ -639,6 +639,19 @@ final class Pipeline {
 		$hintsByHash = array(); // [seg_hash][lang] => ['src','dst','score']
 
 		if ( ! empty( $tmItemsByHash ) && ! empty( $tmNeededLangs ) && class_exists( __NAMESPACE__ . '\\TranslationMemory' ) ) {
+			// Track exact `(lang, seg_hash)` pairs needed by non-retranslate rows so clean langs are never re-saved/counted.
+			$neededByLang = array();
+			foreach ( $rowWork as $pid => $langMap ) {
+				foreach ( $langMap as $lang => $rw ) {
+					if ( $rw['is_retrans'] ) {
+						continue;
+					}
+					foreach ( array_keys( $rw['need_hashes'] ) as $nh ) {
+						$neededByLang[ $lang ][ $nh ] = true;
+					}
+				}
+			}
+
 			$tmLangs = array_keys( $tmNeededLangs );
 			$tmMulti = method_exists( TranslationMemory::class, 'autofillMulti' )
 				? TranslationMemory::autofillMulti( $tmLangs, array_values( $tmItemsByHash ) )
@@ -651,10 +664,14 @@ final class Pipeline {
 
 				foreach ( $filled as $fh => $fDst ) {
 					$fDst = trim( (string) $fDst );
-					if ( '' === $fDst || ! isset( $allSegMeta[ $fh ] ) ) {
+					if ( '' === $fDst || ! isset( $allSegMeta[ $fh ] ) || empty( $neededByLang[ $tl ][ $fh ] ) ) {
 						continue;
 					}
-					$meta                     = $allSegMeta[ $fh ];
+					$meta  = $allSegMeta[ $fh ];
+					$check = Glossary::validateIntegrity( (string) $meta['source'], $fDst, (string) $meta['ctx'] );
+					if ( empty( $check['valid'] ) ) {
+						continue;
+					}
 					$accumNormal[ $tl ][ $fh ] = array(
 						'seg_hash'   => $fh,
 						'ctx'        => $meta['ctx'],
@@ -665,7 +682,7 @@ final class Pipeline {
 					++$bStats['tm_filled'];
 				}
 				foreach ( $hints as $hh => $hInfo ) {
-					if ( is_array( $hInfo ) && ! empty( $hInfo['src'] ) && ! empty( $hInfo['dst'] ) ) {
+					if ( ! empty( $neededByLang[ $tl ][ $hh ] ) && is_array( $hInfo ) && ! empty( $hInfo['src'] ) && ! empty( $hInfo['dst'] ) ) {
 						$hintsByHash[ $hh ][ $tl ] = $hInfo;
 					}
 				}
@@ -844,6 +861,7 @@ final class Pipeline {
 						'type'            => 'GET',
 						'timeout'         => (int) ( $t0['timeout'] ?? 30 ),
 						'connect_timeout' => (int) ( $t0['connect_timeout'] ?? 10 ),
+						'redirection'     => max( 0, min( 2, (int) ( $t0['redirection'] ?? 0 ) ) ),
 						'sslverify'       => array_key_exists( 'sslverify', $t0 ) ? (bool) $t0['sslverify'] : false,
 					);
 				}
@@ -920,7 +938,8 @@ final class Pipeline {
 			}
 		}
 
-		// 7. Save ONCE per language (`compileSnapshots = false`) and compile `global.php` ONCE per dirty language.
+		// 7. Save grouped by `post_id` (`compileSnapshots = false`) so every segment keeps accurate post_id attribution
+		//    for same-post TM hints & Admin Studio, then compile `global.php` ONCE per dirty language.
 		$persistedHashes = array(); // [lang][seg_hash] => true
 		$compiledLangs   = array();
 		$langsToSave     = array_values( array_unique( array_merge( array_keys( $accumNormal ), array_keys( $accumForce ) ) ) );
@@ -928,24 +947,24 @@ final class Pipeline {
 		foreach ( $langsToSave as $lang ) {
 			$didSave = false;
 			if ( ! empty( $accumNormal[ $lang ] ) ) {
-				$items    = array_values( $accumNormal[ $lang ] );
-				$repPid   = self::representativePostId( $items );
-				$saveRes  = BundleStore::saveSegments( $lang, $items, $repPid, 1, false, false );
-				if ( (int) ( $saveRes['saved'] ?? 0 ) > 0 ) {
-					$didSave = true;
-					foreach ( $items as $it ) {
-						$persistedHashes[ $lang ][ $it['seg_hash'] ] = true;
+				foreach ( self::groupItemsByPostId( array_values( $accumNormal[ $lang ] ) ) as $savePid => $postItems ) {
+					$saveRes = BundleStore::saveSegments( $lang, $postItems, (int) $savePid, 1, false, false );
+					if ( (int) ( $saveRes['saved'] ?? 0 ) > 0 ) {
+						$didSave = true;
+						foreach ( $postItems as $it ) {
+							$persistedHashes[ $lang ][ $it['seg_hash'] ] = true;
+						}
 					}
 				}
 			}
 			if ( ! empty( $accumForce[ $lang ] ) ) {
-				$items    = array_values( $accumForce[ $lang ] );
-				$repPid   = self::representativePostId( $items );
-				$saveRes  = BundleStore::saveSegments( $lang, $items, $repPid, 1, true, false );
-				if ( (int) ( $saveRes['saved'] ?? 0 ) > 0 ) {
-					$didSave = true;
-					foreach ( $items as $it ) {
-						$persistedHashes[ $lang ][ $it['seg_hash'] ] = true;
+				foreach ( self::groupItemsByPostId( array_values( $accumForce[ $lang ] ) ) as $savePid => $postItems ) {
+					$saveRes = BundleStore::saveSegments( $lang, $postItems, (int) $savePid, 1, true, false );
+					if ( (int) ( $saveRes['saved'] ?? 0 ) > 0 ) {
+						$didSave = true;
+						foreach ( $postItems as $it ) {
+							$persistedHashes[ $lang ][ $it['seg_hash'] ] = true;
+						}
 					}
 				}
 			}
@@ -1274,6 +1293,7 @@ final class Pipeline {
 					'type'            => 'GET',
 					'timeout'         => (int) ( $tier['timeout'] ?? 30 ),
 					'connect_timeout' => (int) ( $tier['connect_timeout'] ?? 10 ),
+					'redirection'     => max( 0, min( 2, (int) ( $tier['redirection'] ?? 0 ) ) ),
 					'sslverify'       => array_key_exists( 'sslverify', $tier ) ? (bool) $tier['sslverify'] : false,
 				);
 			}
@@ -1353,9 +1373,12 @@ final class Pipeline {
 				'http_code' => 0,
 			);
 		}
+		$finalUrl = ( isset( $resp['url'] ) && is_string( $resp['url'] ) && '' !== trim( $resp['url'] ) )
+			? (string) $resp['url']
+			: (string) ( $tier['url'] ?? '' );
 		return DomExtractor::acceptFetchedHtml(
 			$post_id,
-			(string) ( $tier['url'] ?? '' ),
+			$finalUrl,
 			(int) ( $resp['code'] ?? 0 ),
 			(string) ( $resp['body'] ?? '' )
 		);
@@ -1451,21 +1474,17 @@ final class Pipeline {
 	}
 
 	/**
-	 * Pick a representative post_id for a single-language `BundleStore::saveSegments()` batch.
+	 * Group prepared segment records by `post_id` so `BundleStore::saveSegments()` preserves accurate per-post attribution.
 	 *
 	 * @param array<int,array<string,mixed>> $items Prepared items with optional `post_id`.
+	 * @return array<int,array<int,array<string,mixed>>>
 	 */
-	private static function representativePostId( array $items ): int {
-		$pids = array();
+	private static function groupItemsByPostId( array $items ): array {
+		$byPost = array();
 		foreach ( $items as $it ) {
-			$p = (int) ( $it['post_id'] ?? 0 );
-			if ( $p > 0 ) {
-				$pids[ $p ] = true;
-			}
+			$pid              = max( 0, (int) ( $it['post_id'] ?? 0 ) );
+			$byPost[ $pid ][] = $it;
 		}
-		if ( 1 === count( $pids ) ) {
-			return (int) array_key_first( $pids );
-		}
-		return ! empty( $pids ) ? (int) array_key_first( $pids ) : 0;
+		return $byPost;
 	}
 }
