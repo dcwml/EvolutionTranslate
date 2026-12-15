@@ -41,6 +41,7 @@ $v151PrevOptions = $GLOBALS['_evot_mock_options'];
 $v151PrevPosts   = $GLOBALS['_evot_mock_post_objects'] ?? array();
 $v151PrevMeta    = $GLOBALS['_evot_mock_post_meta'] ?? array();
 $v151PrevHttp    = $GLOBALS['_evot_mock_http_body'] ?? '';
+$v151PrevWpdb    = $GLOBALS['wpdb'] ?? null;
 
 $mockDb->segments = array();
 $mockDb->queue    = array();
@@ -309,6 +310,110 @@ evot_assert(
 	'done' === $v151QueueStatus( $mockDb, $v151RtPid, 'es' )
 	&& 0 === strpos( (string) ( $v151SegRow( $mockDb, 'es', $h1 )['translated_text'] ?? '' ), 'REALL-' ),
 	'v1.5.1 P0-2: submitting second half of retranslate_all overwrites locked segments and marks queue done'
+);
+
+// 1e) Sequential `retranslate_all` (`claim(max_items=2) -> submit -> claim(max_items=2) -> submit`):
+//     MUST advance to the remaining 2 segments instead of looping on the first 2 forever, then mark done & clear progress.
+$mockDb->queue = array(
+	array( 'id' => 81014, 'post_id' => $v151RtPid, 'lang' => 'es', 'reason' => 'retranslate_all', 'status' => 'pending', 'attempts' => 0, 'updated_at' => '2026-12-15 01:02:00' ),
+);
+$v151Seq1     = Rest::getWork( new WP_REST_Request( array(), array( 'lang' => 'es', 'include_js' => '0', 'max_items' => '2' ) ) )->get_data();
+$v151Seq1Srcs = array_map( static function ( $it ) { return $it['s']; }, (array) ( $v151Seq1['items'] ?? array() ) );
+Rest::postWorkSubmit( new WP_REST_Request( array( 'pkg' => $v151Seq1['pkg'], 't' => $v151BuildT( $v151Seq1, 'SEQ-1' ) ) ) );
+evot_assert(
+	2 === count( $v151Seq1Srcs ) && 'pending' === $v151QueueStatus( $mockDb, $v151RtPid, 'es' ),
+	'v1.5.1 P0-2 sequential retranslate_all: first submit leaves row pending until remaining segments complete'
+);
+$v151Seq2     = Rest::getWork( new WP_REST_Request( array(), array( 'lang' => 'es', 'include_js' => '0', 'max_items' => '2' ) ) )->get_data();
+$v151Seq2Srcs = array_map( static function ( $it ) { return $it['s']; }, (array) ( $v151Seq2['items'] ?? array() ) );
+evot_assert(
+	2 === count( $v151Seq2Srcs )
+	&& array() === array_intersect( $v151Seq1Srcs, $v151Seq2Srcs )
+	&& 4 === count( array_unique( array_merge( $v151Seq1Srcs, $v151Seq2Srcs ) ) ),
+	'v1.5.1 P0-2 sequential retranslate_all: second claim advances to remaining 2 disjoint segments instead of looping'
+);
+Rest::postWorkSubmit( new WP_REST_Request( array( 'pkg' => $v151Seq2['pkg'], 't' => $v151BuildT( $v151Seq2, 'SEQ-2' ) ) ) );
+$v151ProgAfter = get_post_meta( $v151RtPid, WorkPackages::RT_PROGRESS_META, true );
+evot_assert(
+	'done' === $v151QueueStatus( $mockDb, $v151RtPid, 'es' )
+	&& ( '' === $v151ProgAfter || empty( $v151ProgAfter['es'] ) ),
+	'v1.5.1 P0-2 sequential retranslate_all: second submit marks queue done and clears _evot_rt_progress'
+);
+
+// 1f) 100% human-locked (`status=2`) page queued with `retranslate` (not `retranslate_all`) is cleanly marked done
+//     (matching Pipeline `all_locked_protected`) instead of staying pending forever with empty items[].
+$mockDb->queue = array(
+	array( 'id' => 81015, 'post_id' => $v151RtPid, 'lang' => 'es', 'reason' => 'retranslate', 'status' => 'pending', 'attempts' => 0, 'updated_at' => '2026-12-15 01:03:00' ),
+);
+$v151AllLockClaim = Rest::getWork( new WP_REST_Request( array(), array( 'lang' => 'es', 'include_js' => '0' ) ) )->get_data();
+evot_assert(
+	array() === ( $v151AllLockClaim['items'] ?? null )
+	&& 'done' === $v151QueueStatus( $mockDb, $v151RtPid, 'es' )
+	&& 0 === (int) ( $v151AllLockClaim['remaining_posts'] ?? -1 ),
+	'v1.5.1 P0-2: 100% status=2 locked page queued with retranslate is marked done cleanly by GET /work'
+);
+
+// 1g) Multi-pass `rt_partial` reset: Pass 0 hits `max_items=2` on autofillable SKU tokens on the same post
+//     (setting `rt_partial[fr]=true`), Step 3 autofills the SKUs for `es`, Pass 1 rescans from `$scanCache` and collects
+//     ALL remaining `retranslate` segments for `fr` -> stale `rt_partial` is cleared so submit marks `fr` done!
+$v151MpPid = 8109;
+$v151MpS1  = 'M8109-AA';
+$v151MpS2  = 'M8109-BB';
+$v151MpS3  = 'Bespoke bronze dining table';
+$v151MpH1  = BundleStore::hash( $v151MpS1 );
+$v151MpH2  = BundleStore::hash( $v151MpS2 );
+$v151MpH3  = BundleStore::hash( $v151MpS3 );
+// es (ordered first in target_langs) has missing S1, S2 (autofillable SKUs) + S3 already translated;
+// fr (ordered second) has `retranslate` needing only S3 (S1 & S2 status=2 locked, S3 status=1).
+BundleStore::saveSegments(
+	'es',
+	array(
+		array( 'seg_hash' => $v151MpH3, 'source' => $v151MpS3, 'translated' => 'Mesa de comedor de bronce', 'ctx' => 'body', 'status' => 2 ),
+	),
+	$v151MpPid,
+	2,
+	true,
+	true
+);
+BundleStore::saveSegments(
+	'fr',
+	array(
+		array( 'seg_hash' => $v151MpH1, 'source' => $v151MpS1, 'translated' => $v151MpS1, 'ctx' => 'body', 'status' => 2 ),
+		array( 'seg_hash' => $v151MpH2, 'source' => $v151MpS2, 'translated' => $v151MpS2, 'ctx' => 'body', 'status' => 2 ),
+		array( 'seg_hash' => $v151MpH3, 'source' => $v151MpS3, 'translated' => 'Ancienne table en bronze', 'ctx' => 'body', 'status' => 1 ),
+	),
+	$v151MpPid,
+	2,
+	true,
+	true
+);
+$GLOBALS['_evot_mock_post_meta'][ $v151MpPid ] = array(
+	'_evot_seg_index'        => array(
+		$v151MpH1 => array( 'body', $v151MpS1 ),
+		$v151MpH2 => array( 'body', $v151MpS2 ),
+		$v151MpH3 => array( 'body', $v151MpS3 ),
+	),
+	'_evot_seg_index_at'     => '2026-12-15 01:05:05',
+	'_evot_seg_index_source' => 'loopback',
+);
+$mockDb->postsMap[ $v151MpPid ] = array( 'post_status' => 'publish', 'post_type' => 'page', 'post_title' => 'MultiPass RT' );
+$GLOBALS['_evot_mock_post_objects'][ $v151MpPid ] = (object) array( 'ID' => $v151MpPid, 'post_status' => 'publish', 'post_type' => 'page', 'post_title' => 'MultiPass RT' );
+$mockDb->queue = array(
+	array( 'id' => 81091, 'post_id' => $v151MpPid, 'lang' => 'es', 'reason' => 'modified', 'status' => 'pending', 'attempts' => 0, 'updated_at' => '2026-12-15 01:05:00' ),
+	array( 'id' => 81092, 'post_id' => $v151MpPid, 'lang' => 'fr', 'reason' => 'retranslate', 'status' => 'pending', 'attempts' => 0, 'updated_at' => '2026-12-15 01:05:00' ),
+);
+$v151MpClaim = Rest::getWork( new WP_REST_Request( array(), array( 'lang' => 'all', 'max_items' => '2', 'include_js' => '0' ) ) )->get_data();
+evot_assert(
+	2 === (int) ( $v151MpClaim['autofilled'] ?? 0 )
+	&& 1 === count( $v151MpClaim['items'] ?? array() )
+	&& $v151MpS3 === (string) ( $v151MpClaim['items'][0]['s'] ?? '' ),
+	'v1.5.1 multi-pass rt_partial: Pass 0 autofills 2 SKUs for es and Pass 1 claims remaining retranslate item for fr'
+);
+$v151MpSid = (string) ( $v151MpClaim['items'][0]['id'] ?? '' );
+Rest::postWorkSubmit( new WP_REST_Request( array( 'pkg' => $v151MpClaim['pkg'], 't' => array( $v151MpSid => array( 'fr' => 'Table de salle à manger en bronze sur mesure' ) ) ) ) );
+evot_assert(
+	'done' === $v151QueueStatus( $mockDb, $v151MpPid, 'fr' ),
+	'v1.5.1 multi-pass rt_partial: stale rt_partial from Pass 0 is reset on Pass 1 so submit completes fr queue row'
 );
 
 // =============================================================================================
@@ -717,4 +822,8 @@ $GLOBALS['_evot_mock_http_body']    = $v151PrevHttp;
 $mockDb->segments                   = array();
 $mockDb->queue                      = array();
 $mockDb->postsMap                   = array();
-unset( $GLOBALS['wpdb'] );
+if ( null !== $v151PrevWpdb ) {
+	$GLOBALS['wpdb'] = $v151PrevWpdb;
+} else {
+	unset( $GLOBALS['wpdb'] );
+}

@@ -24,6 +24,7 @@ final class WorkPackages {
 	const DEFAULT_MAX_CHARS    = 60000;
 	const MAX_CLAIM_PASSES     = 3;
 	const MAX_CLAIM_SCAN_POSTS = 30;
+	const RT_PROGRESS_META     = '_evot_rt_progress';
 	const FORMAT_LEGEND        = 'items[]: id=short id, s=source, c=ctx (omitted=body), l=missing langs (omitted=all package langs), tm=memory hint {src,<lang>:dst} (minimal-edit it). Submit: POST /work/submit {"pkg":"<pkg>","t":{"<id>":{"<lang>":"<translation>"}}}';
 
 	/**
@@ -223,6 +224,17 @@ final class WorkPackages {
 						$lc       = (string) $lc;
 						$lcReason = self::langReason( $w, $lc );
 						if ( self::isRetranslateReason( $lcReason ) ) {
+							if ( $scan['total'] > 0 && empty( $scan['dirty'][ $lc ] ) ) {
+								// All segments are either human-locked (for `retranslate`, matching Pipeline `all_locked_protected`)
+								// or already recorded complete in `_evot_rt_progress` (for `retranslate_all`).
+								if ( QueueWorker::markPostLangDone( $pid, $lc, true ) > 0 ) {
+									$drainedAny = true;
+								}
+								if ( 'retranslate_all' === $lcReason ) {
+									self::clearRetranslateProgress( $pid, $lc );
+								}
+								continue;
+							}
 							$rtLangs[ $lc ] = $lcReason;
 							continue;
 						}
@@ -239,13 +251,15 @@ final class WorkPackages {
 					}
 					$postMeta[ $pid ] = array( 'sch' => ! empty( $scan['scheduled'] ) );
 					if ( ! empty( $rtLangs ) ) {
-						$postMeta[ $pid ]['rt'] = $rtLangs;
+						$postMeta[ $pid ]['rt']     = $rtLangs;
+						$postMeta[ $pid ]['rt_ver'] = (string) ( $w['updated'] ?? '' );
 					}
 					$scanCache[ $pid ] = $scan;
 				} else {
 					$scan = $scanCache[ $pid ];
 				}
 
+				unset( $postMeta[ $pid ]['rt_partial'] );
 				$postSkippedCap    = false;
 				$skippedCapByLang  = array();
 				foreach ( $w['langs'] as $lc ) {
@@ -989,8 +1003,9 @@ final class WorkPackages {
 			BundleStore::compileSnapshot( (string) $lc, 0 );
 		}
 
-		$postLangs = array();
-		$hasJs     = false;
+		$postLangs      = array();
+		$postLangHashes = array();
+		$hasJs          = false;
 		foreach ( $entries as $e ) {
 			if ( ! isset( $touched[ $e['lang'] ] ) ) {
 				continue;
@@ -999,7 +1014,9 @@ final class WorkPackages {
 				$hasJs = true;
 			}
 			foreach ( (array) $e['p'] as $p ) {
-				$postLangs[ (int) $p ][ $e['lang'] ] = true;
+				$ppid                                          = (int) $p;
+				$postLangs[ $ppid ][ $e['lang'] ]              = true;
+				$postLangHashes[ $ppid ][ $e['lang'] ][]       = (string) $e['h'];
 			}
 		}
 
@@ -1039,12 +1056,27 @@ final class WorkPackages {
 				}
 				if ( $sched || ! $partialIdx ) {
 					$coverage[ $pid ][ $lc ] = (float) $cov['pct'];
+					$rtMode                  = (string) ( $postMeta[ $pid ]['rt'][ $lc ] ?? '' );
+					$rtDoneMap               = array();
+					if ( 'retranslate_all' === $rtMode && ! empty( $postLangHashes[ $pid ][ $lc ] ) ) {
+						$rtVer     = (string) ( $postMeta[ $pid ]['rt_ver'] ?? '' );
+						$rtDoneMap = self::recordRetranslateDone( $pid, (string) $lc, $rtVer, $postLangHashes[ $pid ][ $lc ] );
+					}
 					if ( $cov['total'] > 0 && 0 === (int) $cov['dirty'] ) {
-						$rtMode = (string) ( $postMeta[ $pid ]['rt'][ $lc ] ?? '' );
 						if ( '' !== $rtMode ) {
-							$rtBlocked = ! empty( $postMeta[ $pid ]['rt_blocked'][ $lc ] ) || ! empty( $postMeta[ $pid ]['rt_partial'][ $lc ] );
-							if ( ! $rtBlocked ) {
+							$rtBlocked = ! empty( $postMeta[ $pid ]['rt_blocked'][ $lc ] );
+							$rtPartial = ! empty( $postMeta[ $pid ]['rt_partial'][ $lc ] );
+							if ( 'retranslate_all' === $rtMode && $rtPartial && ! $rtBlocked && ! empty( $rtDoneMap ) ) {
+								$idxHashes = array_keys( DomExtractor::loadSegIndex( $pid ) );
+								if ( ! empty( $idxHashes ) && empty( array_diff( $idxHashes, array_keys( $rtDoneMap ) ) ) ) {
+									$rtPartial = false;
+								}
+							}
+							if ( ! $rtBlocked && ! $rtPartial ) {
 								QueueWorker::markPostLangDone( $pid, (string) $lc, true );
+								if ( 'retranslate_all' === $rtMode ) {
+									self::clearRetranslateProgress( $pid, (string) $lc );
+								}
 								$completed[ $pid ][] = (string) $lc;
 							}
 						} else {
@@ -1177,7 +1209,7 @@ final class WorkPackages {
 				$d = DomExtractor::dirtyFromIndex( $pid, $langs );
 				if ( null !== $d && $d['total'] > 0 ) {
 					$segs  = DomExtractor::loadSegIndex( $pid );
-					$dirty = self::expandRetranslateDirty( $segs, (array) $d['dirty'], $w );
+					$dirty = self::expandRetranslateDirty( $pid, $segs, (array) $d['dirty'], $w );
 					return array(
 						'ok'        => true,
 						'total'     => (int) $d['total'],
@@ -1223,7 +1255,7 @@ final class WorkPackages {
 		foreach ( $langs as $lc ) {
 			$dirty[ $lc ] = (array) ( $b['lang_status'][ $lc ]['dirty_hashes'] ?? array() );
 		}
-		$dirty = self::expandRetranslateDirty( $segs, $dirty, $w );
+		$dirty = self::expandRetranslateDirty( $pid, $segs, $dirty, $w );
 		return array(
 			'ok'        => true,
 			'total'     => (int) ( $b['segment_count'] ?? count( $segs ) ),
@@ -1236,26 +1268,39 @@ final class WorkPackages {
 
 	/**
 	 * For languages queued with `retranslate` / `retranslate_all`, expand dirty hashes to include non-locked (`status < 2`)
-	 * or all page segments so Mode A `/work` retranslates them cleanly instead of seeing 0 dirty segments.
+	 * or remaining `retranslate_all` segments (excluding hashes already submitted under the same queue version).
 	 *
-	 * @param array<string,array<int,mixed>> $segs  Page segment index `[hash => [ctx, source]]`.
+	 * @param int                             $pid   Post ID.
+	 * @param array<string,array<int,mixed>>  $segs  Page segment index `[hash => [ctx, source]]`.
 	 * @param array<string,array<int,string>> $dirty Default missing-only dirty hashes per lang.
 	 * @param array<string,mixed>             $w     Work row.
 	 * @return array<string,array<int,string>>
 	 */
-	private static function expandRetranslateDirty( array $segs, array $dirty, array $w ): array {
+	private static function expandRetranslateDirty( int $pid, array $segs, array $dirty, array $w ): array {
 		if ( empty( $segs ) ) {
 			return $dirty;
 		}
 		$allHashes = array_keys( $segs );
+		$ver       = (string) ( $w['updated'] ?? '' );
 		foreach ( (array) ( $w['langs'] ?? array() ) as $lc ) {
 			$lc       = (string) $lc;
 			$lcReason = self::langReason( $w, $lc );
 			if ( 'retranslate_all' === $lcReason ) {
-				$dirty[ $lc ] = $allHashes;
+				$doneMap = self::loadRetranslateDone( $pid, $lc, $ver );
+				if ( ! empty( $doneMap ) ) {
+					$rem = array();
+					foreach ( $allHashes as $h ) {
+						if ( ! isset( $doneMap[ $h ] ) ) {
+							$rem[] = (string) $h;
+						}
+					}
+					$dirty[ $lc ] = $rem;
+				} else {
+					$dirty[ $lc ] = $allHashes;
+				}
 			} elseif ( 'retranslate' === $lcReason ) {
-				$details      = BundleStore::getSegmentsDetail( $lc, $allHashes );
-				$nonLocked    = array();
+				$details   = BundleStore::getSegmentsDetail( $lc, $allHashes );
+				$nonLocked = array();
 				foreach ( $allHashes as $h ) {
 					if ( isset( $details[ $h ] ) && (int) ( $details[ $h ]['status'] ?? 0 ) >= 2 ) {
 						continue;
@@ -1603,6 +1648,71 @@ final class WorkPackages {
 			}
 		}
 		return $map;
+	}
+
+	/**
+	 * Load already-submitted `retranslate_all` segment hashes for `(post_id, lang)` matching queue version `$ver`.
+	 *
+	 * @return array<string,int>
+	 */
+	private static function loadRetranslateDone( int $pid, string $lang, string $ver ): array {
+		if ( $pid <= 0 || ! function_exists( 'get_post_meta' ) ) {
+			return array();
+		}
+		$all = get_post_meta( $pid, self::RT_PROGRESS_META, true );
+		if ( ! is_array( $all ) || ! isset( $all[ $lang ] ) || ! is_array( $all[ $lang ] ) ) {
+			return array();
+		}
+		if ( (string) ( $all[ $lang ]['ver'] ?? '' ) !== $ver ) {
+			return array();
+		}
+		return isset( $all[ $lang ]['done'] ) && is_array( $all[ $lang ]['done'] ) ? $all[ $lang ]['done'] : array();
+	}
+
+	/**
+	 * Record newly submitted `retranslate_all` segment hashes for `(post_id, lang)` under queue version `$ver`.
+	 *
+	 * @param array<int,string> $hashes Submitted SHA-1 hashes.
+	 * @return array<string,int> Cumulative done map `[hash => 1]`.
+	 */
+	private static function recordRetranslateDone( int $pid, string $lang, string $ver, array $hashes ): array {
+		if ( $pid <= 0 || empty( $hashes ) || ! function_exists( 'get_post_meta' ) || ! function_exists( 'update_post_meta' ) ) {
+			return array();
+		}
+		$all = get_post_meta( $pid, self::RT_PROGRESS_META, true );
+		if ( ! is_array( $all ) ) {
+			$all = array();
+		}
+		if ( ! isset( $all[ $lang ] ) || ! is_array( $all[ $lang ] ) || (string) ( $all[ $lang ]['ver'] ?? '' ) !== $ver ) {
+			$all[ $lang ] = array( 'ver' => $ver, 'done' => array() );
+		}
+		foreach ( $hashes as $h ) {
+			$h = (string) $h;
+			if ( '' !== $h ) {
+				$all[ $lang ]['done'][ $h ] = 1;
+			}
+		}
+		update_post_meta( $pid, self::RT_PROGRESS_META, $all );
+		return $all[ $lang ]['done'];
+	}
+
+	/**
+	 * Clear `_evot_rt_progress` for `(post_id, lang)` once a `retranslate_all` job finishes.
+	 */
+	private static function clearRetranslateProgress( int $pid, string $lang ): void {
+		if ( $pid <= 0 || ! function_exists( 'get_post_meta' ) ) {
+			return;
+		}
+		$all = get_post_meta( $pid, self::RT_PROGRESS_META, true );
+		if ( ! is_array( $all ) || ! isset( $all[ $lang ] ) ) {
+			return;
+		}
+		unset( $all[ $lang ] );
+		if ( empty( $all ) && function_exists( 'delete_post_meta' ) ) {
+			delete_post_meta( $pid, self::RT_PROGRESS_META );
+		} elseif ( function_exists( 'update_post_meta' ) ) {
+			update_post_meta( $pid, self::RT_PROGRESS_META, $all );
+		}
 	}
 
 	/**
