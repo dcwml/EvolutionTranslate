@@ -1,6 +1,6 @@
 <?php
 /**
- * Self-contained portable unit & pipeline test suite for EvolutionTranslate v1.5.0.
+ * Self-contained portable unit & pipeline test suite for EvolutionTranslate v1.5.1.
  * Runs in pure PHP 7.4+ without requiring a live MySQL instance (for CI & pre-packaging gates).
  */
 
@@ -8,7 +8,7 @@ declare(strict_types=1);
 
 define( 'ABSPATH', __DIR__ . '/' );
 define( 'WP_CONTENT_DIR', sys_get_temp_dir() . '/evot_test_wp_content_' . getmypid() );
-define( 'EVOT_VERSION', '1.5.0' );
+define( 'EVOT_VERSION', '1.5.1' );
 define( 'EVOT_FILE', dirname( __DIR__ ) . '/evolution-translate.php' );
 define( 'EVOT_DIR', dirname( __DIR__ ) . '/' );
 define( 'EVOT_CACHE_DIR', WP_CONTENT_DIR . '/cache/evolution-translate/' );

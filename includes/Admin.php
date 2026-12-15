@@ -669,7 +669,7 @@ final class Admin {
 						<div class="evos-card evos-mt-14" id="evotAuditCard" data-audit-status="<?php echo esc_attr( $auStatus ); ?>">
 							<div class="evos-card__head">
 								<div>
-									<h2>全站漏翻与 data-* 属性体检中心（v1.5.0）</h2>
+									<h2>全站漏翻与 data-* 属性体检中心（v1.5.1）</h2>
 									<p class="evos-hint">插件升级后自动异步分片巡检（打开本页自动每 2 秒静默推进直至完成），仅 A 类待译页标红；B 类经外语页二次核验消误报并默认折叠展示。</p>
 								</div>
 								<span class="evos-chip" id="evotAuditStatusChip">

@@ -2,6 +2,33 @@
 
 All notable changes to **EvolutionTranslate** are documented in this file.
 
+## [1.5.1] - 2026-12-15
+
+### Fixed & Hardened (Post-v1.5.0 Deep Audit Hotfix — P0/P1/P2)
+- **Scheduled Publish Handoff & In-Flight Race (`QueueWorker`, `WorkPackages`, `DomExtractor`)**:
+  - **P0-1**: On `future -> publish`, `QueueWorker::onTransitionPostStatus()` clears `_evot_prefetch_hash` / `_evot_content_hash`, bypasses `recalcPostCoverageLocal()`, unconditionally enqueues all active target languages with `reason = 'publish'`, and prevents immediate `save_post:99` ("Publish immediately") from overwriting queued rows with fake 100% local coverage.
+  - **P1-9**: `WorkPackages::commit()` checks real-time `get_post_status()` before trusting a partial `local_scheduled` index: if a `future` post published while a `/work` package was in flight, segments/snapshots are still persisted, `coverage.php` is NOT written, and the published queue row stays `pending`.
+  - **P1-10**: Full-page non-partial renders (`loopback`/`public`) now persist `_evot_last_total_segments` inside `DomExtractor::storeSegIndex()` (and backfill in `WorkPackages::commit()`), ensuring pages translated solely via `/work` + `/work/submit` retain baseline drop protection.
+- **Explicit `retranslate` / `retranslate_all` Protection & Deduplication (`QueueWorker`, `WorkPackages`, `Rest`, `Pipeline`)**:
+  - **P0-2**: `QueueWorker::markPostLangDone($post_id, $lang, $allowRetranslate = false)` guards `AND reason NOT IN ('retranslate', 'retranslate_all')` by default, and `QueueWorker::getPendingSummary()` exposes per-language `reasons_by_lang` alongside `reason`.
+  - `/work`, `/batches`, and `/recheck` never auto-complete `retranslate` / `retranslate_all` rows when `dirty_count === 0`. `WorkPackages::claim()` supports sequential multi-package `retranslate_all` via versioned `_evot_rt_progress` post meta, resets `rt_partial` across multi-pass claims, and cleanly marks 100%-locked `retranslate` pages done.
+  - **P1-8**: `Pipeline::processBatch()` deduplicates shared `(lang, seg_hash)` across normal and retranslate rows (single LLM call, unified merged-`force` DB upsert, isolated per-row errors).
+- **Human-Lock Integrity, Translation Memory & `{placeholder}` Validation (`BundleStore`, `TranslationMemory`, `Glossary`, `WorkPackages`)**:
+  - **P0-3**: `BundleStore::saveSegments()` now ALWAYS protects existing `status >= 2` human-locked rows in both the pre-check and `ON DUPLICATE KEY UPDATE` SQL whenever `$forceOverwriteLocked === false` (even when incoming `$rowStat === 2`), while still allowing brand-new inserts, `status = 1 -> 2` upgrades, and `force = true` overwrites. Mode A TM autofills now save with `status = 1, force = false`, and `compactPush()` strictly forwards `force_overwrite`.
+  - **P1-1**: `TranslationMemory::fetchDonors()` eliminates global `LIMIT` starvation using batched `IN+LIMIT` + iterative peeling of saturated skeletons + bounded per-skeleton fallback (pure MySQL 5.7+ / MariaDB 10.3+ SQL, zero window functions).
+  - **P1-2 & P1-11**: `TranslationMemory::countToken()` and `substitute()` split by `PROTECT_RE` first (never touching `<b1>`, `</a1>`, or `{var1}`) and enforce strict compound boundaries (refusing `10-20`, `2025/2026`, `v1:a`, `A_1`, `10.5.2`); `Glossary::validateIntegrity()` now enforces exact `{placeholder}` multiplicity for JS/template tokens.
+  - **P2**: Added fail-open `tm_indexed` row count + `evot_tm` size in `BundleStore::stats()` and CJK character bigrams in `TranslationMemory::wordSet()` for accurate Chinese/Japanese/Korean fuzzy hints.
+- **Mode A `/work` Concurrency, Multi-Pass Claims & Admin Queue UX (`WorkPackages`, `Rest`, `Admin`, `admin.js`)**:
+  - **P0-4**: `WorkPackages::claim()` runs a bounded multi-pass scan/autofill loop (`MAX_CLAIM_PASSES = 3`, `MAX_CLAIM_SCAN_POSTS = 30`) and always returns `'more' => true` whenever unscanned queued posts remain with empty `items`.
+  - **P1-3**: Scoped `GET_LOCK` to DB identity (`evot_wl_<sha1[0..24]>`), returned retryable HTTP `503` + `Retry-After: 2` (`evot_work_busy`) on explicit lock contention, acquired lock before `loadRecord()` in `submit()` to atomically block concurrent duplicate submits, and eliminated unlocked `evot_work_leases` mutations.
+  - **P1-4 & P2**: Removed hardcoded `{ limit: 1 }` from Admin continuous queue buttons (`POST /queue/run` `{}` delegates to concurrent `Pipeline::run()`), clarified `queue_batch_size` copy, switched Admin Bar count to `QueueWorker::countPublishedPendingPosts()`, fixed array `lang`/`langs` parsing with zero PHP warnings, and standardized HTTP `422` `all_rejected`.
+- **Mode B LLM Truncation Split, Loopback HTTPS & Operational Hygiene (`LlmClient`, `Pipeline`, `Notifier`, `QueueWorker`, `Cli`)**:
+  - **P1-5**: Set `'verifyname' => $verify` alongside `'verify'` in `LlmClient::sendHttpBatch()` for loopback HTTPS.
+  - **P1-6**: Scaled multi-language chunk budgets inversely with language count and tighter ceilings for 8192-output models (`deepseek-chat`, `anthropic`), exposed `'truncated' => bool` in `parseResponse()` (OpenAI/Anthropic/Gemini), and automatically split truncated chunks in half for recursive retry.
+  - **P1-7**: Pushed `$excludePostIds` into SQL `AND post_id NOT IN (...)` in `Pipeline::claimBatch()` / `peekNextPublishedPosts()` so failed posts never starve subsequent batches.
+  - **P2**: Excluded `scheduled_prefetch` from `Notifier` untranslated alert emails and upgraded digest/audit prompts to `/work` + `/work/submit`; wired `CURLOPT_CONNECTTIMEOUT` in `LlmClient::sendSingle()` and skipped final-wave backoff sleep; returned direct failed bundles in `Pipeline::fetchPages()` without triggering `buildLocalPostHtml()`; made `Cli::translate()` exit non-zero via `WP_CLI::error()` when `--lang` has zero active languages.
+  - Expanded zero-dependency portable regression suite from 703 to **799 passing assertions** (`tests/v151-mem.php`, `tests/v151-api.php`, `tests/v151-eng.php`).
+
 ## [1.5.0] - 2026-12-15
 
 ### Added & Improved (Token Diet, Multi-Language Concurrency, Translation Memory & Scheduled Pre-Translation)

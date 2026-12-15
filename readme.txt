@@ -4,7 +4,7 @@ Tags: translation, multilingual, seo, hreflang, ai-localization
 Requires at least: 5.8
 Tested up to: 6.8
 Requires PHP: 7.4
-Stable tag: 1.5.0
+Stable tag: 1.5.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -15,6 +15,13 @@ AI-native whole-page semantic localization engine with O(1) compiled PHP snapsho
 EvolutionTranslate replaces bloated legacy translation plugins with an O(1) zero-SQL compiled snapshot architecture, whole-sentence inline-tag reordering, a 95% Readiness Indexation Gate, Contact Form 7 inquiry language attribution, and native EvolutionCache synergy.
 
 == Changelog ==
+
+= 1.5.1 =
+* Fixed scheduled-post publish handoff (`QueueWorker`, `WorkPackages`): `future -> publish` now clears prefetch/content hashes, bypasses `recalcPostCoverageLocal()`, unconditionally queues all active languages with `reason = 'publish'` (resisting immediate `save_post:99` overwrites), and guards in-flight `scheduled_prefetch` `/work/submit` calls so partial local HTML never writes `coverage.php` or closes the published queue row.
+* Fixed explicit `retranslate` / `retranslate_all` queue protection (`QueueWorker`, `WorkPackages`, `Rest`, `Pipeline`): `markPostLangDone()` guards `reason NOT IN ('retranslate','retranslate_all')` by default, `getPendingSummary()` exposes per-language `reasons_by_lang`, `/work` & `/batches` & `/recheck` never swallow retranslate jobs (with versioned `_evot_rt_progress` for sequential multi-package `retranslate_all` and auto-completion for 100%-locked `retranslate` pages), and `Pipeline` deduplicates shared `(lang, seg_hash)` across normal and retranslate rows.
+* Fixed `status >= 2` human-lock protection & TranslationMemory safety (`BundleStore`, `TranslationMemory`, `Glossary`, `WorkPackages`): `saveSegments()` always protects existing `status >= 2` rows whenever `$forceOverwriteLocked === false` (even if incoming `$rowStat === 2`); Mode A TM autofills save as `status = 1, force = false`; `fetchDonors()` eliminates global `LIMIT` starvation without window functions (MySQL 5.7+ / MariaDB 10.3+); `TranslationMemory` skips `<b1>`/`{var}` spans and compound boundaries (`10-20`, `2025/2026`, `v1:a`, `A_1`); `Glossary::validateIntegrity()` validates `{placeholder}` JS tokens; added CJK bigram fuzzy matching and `tm_indexed` stats.
+* Hardened Mode A `/work` concurrency, multi-pass scanning & baseline tracking (`WorkPackages`, `DomExtractor`, `Rest`, `Admin`, `admin.js`): multi-pass claim loop with explicit `more: true` when autofill empties `max_items`; DB-scoped `GET_LOCK` with retryable HTTP `503` (`evot_work_busy`) and atomic lock-guarded duplicate-submit rejection; persisted `_evot_last_total_segments` on full-page `/work` renders; removed hardcoded `{ limit: 1 }` from Admin continuous queue button so it uses concurrent `Pipeline::run()`; handled array `lang`/`langs` JSON params and consistent HTTP `422` `all_rejected`.
+* Hardened Mode B LLM & pipeline reliability (`LlmClient`, `Pipeline`, `Notifier`, `Cli`): added `'verifyname' => $verify` for loopback HTTPS, scaled multi-language chunk budgets inversely with language count and 8192-output models with automatic half-split retry on output truncation, pushed `$excludePostIds` into SQL `NOT IN (...)`, wired `CURLOPT_CONNECTTIMEOUT` in `sendSingle()`, excluded `scheduled_prefetch` from alert emails (upgraded digest prompt to `/work`), returned non-zero `WP_CLI::error()` on invalid `--lang`, and expanded the portable regression suite to 799 assertions.
 
 = 1.5.0 =
 * Added compact Mode A `/work` + `/work/submit` REST protocol (and `format=compact` on `/batches` and `/push`): site-wide dirty-only deduplication across queued pages and languages, short 8-char IDs without source echoing, single deterministic multi-language rule block, 10-minute exclusive package leases for parallel AI sub-agents, server-side 5D integrity validation, and index-based coverage recomputation without HTTP refetches.

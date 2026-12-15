@@ -10,7 +10,7 @@
 [![WordPress](https://img.shields.io/badge/WordPress-5.8%2B-0f172a?style=flat-square)](https://wordpress.org/)
 [![PHP](https://img.shields.io/badge/PHP-7.4%2B-4f46e5?style=flat-square)](https://www.php.net/)
 [![Security](https://img.shields.io/badge/红队加固-5层REST防爆破%20%2B%20零XSS%20%2B%20SSRF锁-16a34a?style=flat-square)](./SECURITY.md)
-[![Tests](https://img.shields.io/badge/回归门禁-703%20项断言全通-09090b?style=flat-square)](#验证与开发)
+[![Tests](https://img.shields.io/badge/回归门禁-799%20项断言全通-09090b?style=flat-square)](#验证与开发)
 [![License](https://img.shields.io/badge/许可证-GPLv2%2B-64748b?style=flat-square)](./LICENSE)
 
 [核心优势对比](#为什么我们比市面上的多语言插件更好) ·
@@ -25,6 +25,25 @@
 ---
 
 **核心一句话**：把传统多语言插件的“碎词机翻 + 大表慢查询 + 拖垮 Google 收录”彻底重写——**前台 `0` 次 SQL 查询、整句级母语语序重排、未满 `95%` 自动防收录保护、静态页一次精翻永久锁死、日更博客全自动翻译，并通过开放 REST API 原生支持任意 AI 编程工具（Cursor / Claude Code / Codex / Windsurf / ZCode / Antigravity 等）一键零 API 费远程接管与每日定时增量巡检。**
+
+---
+
+## v1.5.1 更新说明（v1.5.0 全链路深度审计加固：定时发布交接 + 强制重翻保护 + 人工锁与翻译记忆防误伤 + 并发与截断自愈）
+
+1. **定时发布正式上线与在途包竞态修复（P0-1 / P1-9 / P1-10）**：
+   - 定时文章从 `future` 转为 `publish` 时，自动清理预翻译指纹并绕过本地不完整重算，强制按 `publish` 全语种入队（抵御「立即发布」同请求 `save_post:99` 回写），确保首次完整抓页生成真实 `coverage.php` 与全站页头/页脚译文；
+   - 若预翻译 `/work` 包在途期间文章已发布，`POST /work/submit` 会保留译文与快照但绝不拿不完整局部索引写入覆盖率或提前完结发布队列；同时全页 `/work` 抓取自动写入 `_evot_last_total_segments` 基线，防止断崖式覆盖率保护失效。
+2. **显式重翻（`retranslate` / `retranslate_all`）全链路保护与去重（P0-2 / P1-8）**：
+   - `QueueWorker::markPostLangDone()` 默认保护 `retranslate` / `retranslate_all` 队列行不被普通拉取或自愈逻辑静默关闭，`getPendingSummary()` 补充按语种粒度 `reasons_by_lang`；
+   - `/work`、`/batches`、`/recheck` 均正确识别并处理重翻任务（支持分多包顺序领取 `retranslate_all` 进度追踪与 100% 锁定页自动收口）；Mode B `Pipeline` 自动合并同批次普通行与重翻行的重复 `(lang, seg_hash)`，杜绝重复调 LLM 与重复写库。
+3. **人工定稿锁（`status=2`）铁壁守护、翻译记忆防饥饿与 `{placeholder}` 校验（P0-3 / P1-1 / P1-2 / P1-11 / P2）**：
+   - `BundleStore::saveSegments()` 在 `force=false` 时（即便传入 `status=2`）也在前置检查与 SQL 层双重锁死已有 `status >= 2` 人工译文，Mode A 翻译记忆自动填充统一落库为 `status=1, force=false`；
+   - `TranslationMemory::fetchDonors()` 消除高频骨架全局 `LIMIT` 饥饿（兼容 MySQL 5.7+ / MariaDB 10.3+，零窗口函数），替换阶段严格跳过 `<b1>`/`{var1}` 保护段与 `10-20`/`2025/2026`/`v1:a`/`A_1` 复合边界，并新增 CJK 字符二元组模糊匹配与 `tm_indexed` 统计；`Glossary::validateIntegrity()` 新增 `{count}` 等 JS 占位符严格校验。
+4. **Mode A 锁安全、多轮扫描与后台连续队列提速（P0-4 / P1-3 / P1-4 / P2）**：
+   - `/work` 在自动填充清空本批上限时自动多轮续扫后续待译页，并始终在仍有未扫队列时返回 `more: true`；租约 `GET_LOCK` 按数据库实例隔离、锁冲突返回可重试 HTTP `503`（`evot_work_busy`），`submit()` 锁内原子防并发重复提交；
+   - 移除后台「连续推进」按钮硬编码 `{ limit: 1 }` 改为走多页并发 `Pipeline::run()`，兼容 JSON 数组形态 `lang`/`langs` 参数，统一全拒绝 HTTP `422`。
+5. **Mode B 截断自动半拆重试、回环 HTTPS 与运维细节（P1-5 / P1-6 / P1-7 / P2）**：
+   - 多语块预算随目标语种数量与 8192 输出上限模型（如 `deepseek-chat` / `anthropic`）自动缩放，检测到输出截断时自动对半拆块重试；`sendHttpBatch()` 补齐 `verifyname` 与 `sendSingle()` 连接超时；`claimBatch()` 将排除列表下推至 SQL `NOT IN`；未译告警邮件排除 `scheduled_prefetch` 并升级内嵌接管提示词为 `/work`；`wp evot translate` 非法 `--lang` 返回非零退出码；回归门禁扩充至 **799 项断言全通过**。
 
 ---
 
@@ -290,7 +309,7 @@ wp evolutiontranslate rotate_key             # 一键轮换 REST API 接管密�
 
 ## 验证与开发
 
-本插件自带零外部依赖的回归测试套件（`v1.5.0` 共 **703 项断言**）：
+本插件自带零外部依赖的回归测试套件（`v1.5.1` 共 **799 项断言**）：
 
 ```bash
 php -l evolution-translate.php
