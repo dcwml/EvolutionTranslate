@@ -618,12 +618,12 @@ final class TranslationMemory {
 				);
 			}
 
-			if ( $wc >= 2 && ! empty( $pool ) ) {
+			if ( $wc >= 2 && $e['pid'] > 0 && ! empty( $pool ) ) {
 				foreach ( $pool as $c ) {
 					if ( $c['seg_hash'] === $hash || 0 === $c['wc'] || $c['src'] === $norm ) {
 						continue;
 					}
-					if ( $e['pid'] > 0 && $c['pid'] !== $e['pid'] ) {
+					if ( $c['pid'] !== $e['pid'] ) {
 						continue;
 					}
 					if ( min( $wc, $c['wc'] ) / max( $wc, $c['wc'] ) < 0.5 ) {
