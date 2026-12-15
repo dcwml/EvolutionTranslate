@@ -3557,6 +3557,7 @@ evot_assert(
 unset( $GLOBALS['_evot_mock_post_meta'][42]['_yoast_wpseo_meta-robots-noindex'] );
 
 require __DIR__ . '/v150-memory.php';
+require __DIR__ . '/v150-api.php';
 // Clean temporary test directory.
 $it = new RecursiveIteratorIterator(
 	new RecursiveDirectoryIterator( WP_CONTENT_DIR, RecursiveDirectoryIterator::SKIP_DOTS ),

@@ -450,6 +450,70 @@ final class Rest {
 				'callback'            => array( __CLASS__, 'postDetectProfile' ),
 			)
 		);
+
+		// v1.5.0 compact Mode A protocol (same 5-layer auth as every other route).
+		register_rest_route(
+			self::NS,
+			'/work',
+			array(
+				array(
+					'methods'             => 'GET',
+					'permission_callback' => $auth,
+					'callback'            => array( __CLASS__, 'getWork' ),
+				),
+				array(
+					'methods'             => 'POST',
+					'permission_callback' => $auth,
+					'callback'            => array( __CLASS__, 'getWork' ),
+				),
+			)
+		);
+
+		register_rest_route(
+			self::NS,
+			'/work/submit',
+			array(
+				'methods'             => 'POST',
+				'permission_callback' => $auth,
+				'callback'            => array( __CLASS__, 'postWorkSubmit' ),
+			)
+		);
+	}
+
+	/**
+	 * Ensure the v1.5.0 WorkPackages class is loaded (bootstrap normally require_once's it).
+	 */
+	private static function loadWorkPackages(): void {
+		if ( ! class_exists( __NAMESPACE__ . '\\WorkPackages' ) ) {
+			require_once __DIR__ . '/WorkPackages.php';
+		}
+	}
+
+	/**
+	 * 6c) GET|POST `/work`: Claim a compact site-wide package of dirty items (deduped across queued pages and languages,
+	 * short ids, TM autofill first, rules once, 10-minute lease so parallel agents get disjoint items) (v1.5.0).
+	 */
+	public static function getWork( \WP_REST_Request $request ): \WP_REST_Response {
+		self::loadWorkPackages();
+		$json   = (array) $request->get_json_params();
+		$getArg = static function ( string $key, $default = null ) use ( $request, $json ) {
+			if ( array_key_exists( $key, $json ) ) {
+				return $json[ $key ];
+			}
+			$p = $request->get_param( $key );
+			return null !== $p ? $p : $default;
+		};
+		return new \WP_REST_Response( WorkPackages::claim( WorkPackages::parseClaimArgs( $getArg ) ), 200 );
+	}
+
+	/**
+	 * 6d) POST `/work/submit`: `{"pkg":"..","t":{"<id>":{"<lang>":".."}}}` — server resolves source/ctx via the lease,
+	 * validates integrity per item, saves status=2, recomputes coverage from `_evot_seg_index` (v1.5.0).
+	 */
+	public static function postWorkSubmit( \WP_REST_Request $request ): \WP_REST_Response {
+		self::loadWorkPackages();
+		$res = WorkPackages::submit( (array) $request->get_json_params() );
+		return new \WP_REST_Response( $res['body'], (int) $res['status'] );
 	}
 
 	/**
@@ -732,7 +796,7 @@ final class Rest {
 			++$scannedPosts;
 			$pid     = (int) $pid;
 			$useHtml = ( $postIdReq > 0 && $pid === $postIdReq ) ? $rawHtmlIn : '';
-			$b       = DomExtractor::extractBundle( $pid, '', $targets, $useHtml, $recheck );
+			$b       = DomExtractor::extractBundle( $pid, '', $targets, $useHtml, $recheck, '' !== $useHtml ? array( 'store_index' => true ) : array() );
 			$fetchOk = ! empty( $b['fetch_ok'] );
 
 			if ( ! $fetchOk ) {
@@ -874,7 +938,8 @@ final class Rest {
 		}
 
 		$rules = array();
-		foreach ( $targets as $lc ) {
+		$compact = ( 'compact' === sanitize_key( (string) $getArg( 'format', '' ) ) );
+		foreach ( ( $compact ? array() : $targets ) as $lc ) {
 			$rules[ $lc ] = Glossary::buildPromptRules( $lc );
 		}
 
@@ -886,6 +951,24 @@ final class Rest {
 			$emptyReason = ! empty( $failedPosts )
 				? 'fetch_failed'
 				: ( $hasMore ? 'window_clean_has_more' : 'no_dirty' );
+		}
+
+		// v1.5.0 token diet: `format=compact` returns dirty-only items with short ids and rules ONCE.
+		if ( $compact ) {
+			self::loadWorkPackages();
+			return new \WP_REST_Response(
+				WorkPackages::compactBatches(
+					$bundles,
+					$targets,
+					array(
+						'has_more'     => $hasMore,
+						'next_offset'  => $hasMore ? $nextOffset : null,
+						'failed_posts' => $failedPosts,
+						'reason'       => $emptyReason,
+					)
+				),
+				200
+			);
 		}
 
 		return new \WP_REST_Response(
@@ -1077,7 +1160,17 @@ final class Rest {
 	 *  - Multi-page/multi-lang batch: `{batches: [{lang: "es", post_id: 12, segments: [...]}]}`
 	 */
 	public static function postPush( \WP_REST_Request $request ): \WP_REST_Response {
-		$data       = (array) $request->get_json_params();
+		$data    = (array) $request->get_json_params();
+		// v1.5.0 token diet: `{"post_id":N,"format":"compact","t":{"<id>":{"<lang>":".."}}}` resolved via `_evot_seg_index`.
+		$pushFmt = isset( $data['format'] ) ? (string) $data['format'] : (string) $request->get_param( 'format' );
+		if ( 'compact' === sanitize_key( $pushFmt ) ) {
+			if ( ! isset( $data['post_id'] ) && null !== $request->get_param( 'post_id' ) ) {
+				$data['post_id'] = (int) $request->get_param( 'post_id' );
+			}
+			self::loadWorkPackages();
+			$res = WorkPackages::compactPush( $data );
+			return new \WP_REST_Response( $res['body'], (int) $res['status'] );
+		}
 		$batches    = isset( $data['batches'] ) && is_array( $data['batches'] ) ? $data['batches'] : array( $data );
 		$topRawHtml = '';
 		if ( isset( $data['raw_html'] ) && is_string( $data['raw_html'] ) ) {

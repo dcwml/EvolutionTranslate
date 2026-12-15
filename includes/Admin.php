@@ -427,9 +427,11 @@ final class Admin {
 		$effRecipients  = Options::notifyRecipients();
 
 		$aiPrompt = sprintf(
-			"请连接我的网站 EvolutionTranslate 接口 %s（请求头 X-EvolutionTranslate-Key: %s），帮我一次性全站彻底补齐翻译（绝不遗漏任意语种尾巴）：\n1）先调用 GET %s/audit/status 检查全站体检状态：若 status 为 running，请循环调用 POST %s/audit/tick 直到 status 变为 done；\n2）随后调用 GET %s/queue/pending 拿到全部待译 ID，并用 GET %s/batches?lang=all&only_dirty=1 按每个页面的 dirty_hashes_union 与 missing_by_lang 一次性拉齐所有目标语种的缺失段落（含 data-evot-*、template 与 js_ui），按当地母语买手搜索意图执行 Track A（Title/Meta/FAQ 重构）与 Track B（<b1>/<a1> 整句语序重排），保留全部型号 SKU 并 POST %s/push 永久锁定（status=2）；\n3）全站交付完成后，请顺手在本机 AI 工具中为本站建立一条每日定时巡检任务：先调用 GET %s/queue/pending，若 pending_posts=0 则静默结束；有变更则直接用 lang=all&only_dirty=1 一次性补齐并按返回的 purged_urls 刷新缓存。",
+			"请连接我的网站 EvolutionTranslate 接口 %s（请求头 X-EvolutionTranslate-Key: %s），按 v1.5.0 省 token 协议一次性全站补齐翻译（绝不遗漏任意语种尾巴）：\n1）先调用 GET %s/audit/status：若 status 为 running，循环调用 POST %s/audit/tick 直到 done；\n2）调用 GET %s/queue/pending 查看待译篇数；\n3）循环领取工作包 GET %s/work?lang=all：返回全站跨页去重后的缺失段落（id 短号、s 原文、c 场景（省略即 body）、l 缺失语种（省略即包内全部语种）、tm 记忆参考），翻译规则 rules 每包只给一次。严格按 rules 执行 Track A（title/meta_desc/jsonld 按当地母语买手搜索意图重构，title ≤ 65、meta ≤ 158 字符）与 Track B（<b1>/<a1> 等占位标签必须成对完整保留，可按目标语序重排），型号 SKU、认证、电话原样保留；有 tm 时在其基础上最小改动；\n4）POST %s/work/submit 提交 {\"pkg\":\"<pkg>\",\"t\":{\"<id>\":{\"<语种>\":\"<译文>\"}}}（无需回传原文、哈希或 ctx，服务端自动锁定 status=2 并重算覆盖率）；若返回 rejected，按原因修正后用同一 pkg 重新提交这些 id；\n5）重复 3–4 直到 items 为空且 remaining_posts=0。内容多时可并行开 2–5 个子代理，各自 GET /work 领取各自的包（10 分钟租约保证互不重复）；\n6）仅当 /work 不可用（404，旧版插件）时，退回 GET %s/batches?lang=all&only_dirty=1&format=compact + POST %s/push（format=compact）；\n7）全站完成后，在本机 AI 工具中为本站建立每日定时巡检：先 GET %s/queue/pending，pending_posts=0 则静默结束，否则执行第 3–5 步（需要刷新边缘 CDN 时在 submit 中加 \"urls\":1 取回 purged_urls）。",
 			$restBase,
 			(string) $opts['api_key'],
+			$restBase,
+			$restBase,
 			$restBase,
 			$restBase,
 			$restBase,
@@ -439,14 +441,16 @@ final class Admin {
 		);
 
 		$incPrompt = sprintf(
-			'请连接我的网站 EvolutionTranslate 接口 %s（请求头 X-EvolutionTranslate-Key: %s）：先确认 GET %s/audit/status 已为 done（若仍在 running 则循环调用 POST %s/audit/tick 推进至 done），再调用 GET %s/queue/pending 并配合 GET %s/batches?lang=all&only_dirty=1（按 dirty_hashes_union 与 missing_by_lang 一次性拉齐全部目标语种）精翻当前 %d 篇待补翻内容，POST %s/push 永久锁定（status=2）并按返回的 purged_urls 刷新缓存。',
+			'请连接我的网站 EvolutionTranslate 接口 %s（请求头 X-EvolutionTranslate-Key: %s）：先确认 GET %s/audit/status 已为 done（若仍在 running 则循环调用 POST %s/audit/tick 推进至 done），再调用 GET %s/queue/pending（当前 %d 篇待补翻），然后循环 GET %s/work?lang=all 领取跨页去重工作包（rules 每包只给一次；按 id 精翻 l 列出的全部缺失语种，保留 <b1>/<a1> 占位标签与型号 SKU），POST %s/work/submit 提交 {"pkg":"<pkg>","t":{"<id>":{"<语种>":"<译文>"}}}（自动锁定 status=2），rejected 条目修正后用同一 pkg 重提，直到 items 为空；内容多时可并行多个子代理各自领取。仅当 /work 不可用时退回 GET %s/batches?lang=all&only_dirty=1&format=compact + POST %s/push（format=compact）。',
 			$restBase,
 			(string) $opts['api_key'],
 			$restBase,
 			$restBase,
 			$restBase,
-			$restBase,
 			max( 1, $pendingPosts ),
+			$restBase,
+			$restBase,
+			$restBase,
 			$restBase
 		);
 
@@ -1269,6 +1273,8 @@ final class Admin {
 									<input type="hidden" name="<?php echo esc_attr( Options::OPT ); ?>[_evot_form_submit]" value="1" />
 									<input type="hidden" name="<?php echo esc_attr( Options::OPT ); ?>[_evot_tab_fields][]" value="auto_translate_posts" />
 									<input type="hidden" name="<?php echo esc_attr( Options::OPT ); ?>[_evot_tab_fields][]" value="auto_translate_types" />
+									<input type="hidden" name="<?php echo esc_attr( Options::OPT ); ?>[_evot_tab_fields][]" value="multi_lang_requests" />
+									<input type="hidden" name="<?php echo esc_attr( Options::OPT ); ?>[_evot_tab_fields][]" value="prefetch_scheduled" />
 
 									<div class="evos-card__head">
 										<h2>模式 B · 纯 API 全站托管 &amp; 语义自动引擎</h2>
@@ -1316,6 +1322,36 @@ final class Admin {
 											<label class="evos-lbl">源页抓取超时上限 (10–120 秒)</label>
 											<input type="number" min="10" max="120" name="<?php echo esc_attr( Options::OPT ); ?>[fetch_timeout]" value="<?php echo (int) ( $opts['fetch_timeout'] ?? 30 ); ?>" class="evos-input evos-mono" />
 										</div>
+									</div>
+
+									<!-- v1.5.0 C4: Concurrent pipeline & token diet controls (V5 monochrome) -->
+									<div class="evos-divider"></div>
+									<div class="evos-card__head">
+										<h2>并发流水线与省 token</h2>
+										<span class="evos-chip"><span class="evos-dot evos-dot--ok"></span>v1.5.0</span>
+									</div>
+									<p class="evos-hint">一次推进多篇页面：并发抓取源页、并发调用模型，多语种合并为一次请求；单次推进有时间上限，超时自动留到下一轮继续。</p>
+									<div class="evos-grid-2 evos-mt-10">
+										<div class="evos-field">
+											<label class="evos-lbl" for="evotPipelinePages">每轮流水线篇数 (1–30)</label>
+											<input type="number" min="1" max="30" id="evotPipelinePages" name="<?php echo esc_attr( Options::OPT ); ?>[pipeline_pages]" value="<?php echo (int) ( $opts['pipeline_pages'] ?? 10 ); ?>" class="evos-input evos-mono" />
+										</div>
+										<div class="evos-field">
+											<label class="evos-lbl" for="evotTickBudget">单轮时间上限 (10–120 秒)</label>
+											<input type="number" min="10" max="120" id="evotTickBudget" name="<?php echo esc_attr( Options::OPT ); ?>[tick_time_budget]" value="<?php echo (int) ( $opts['tick_time_budget'] ?? 45 ); ?>" class="evos-input evos-mono" />
+										</div>
+										<div class="evos-field">
+											<label class="evos-lbl" for="evotFetchConcurrency">源页并发抓取数 (1–8)</label>
+											<input type="number" min="1" max="8" id="evotFetchConcurrency" name="<?php echo esc_attr( Options::OPT ); ?>[fetch_concurrency]" value="<?php echo (int) ( $opts['fetch_concurrency'] ?? 4 ); ?>" class="evos-input evos-mono" />
+										</div>
+										<div class="evos-field">
+											<label class="evos-lbl" for="evotLlmConcurrency">模型并发请求数 (1–16)</label>
+											<input type="number" min="1" max="16" id="evotLlmConcurrency" name="<?php echo esc_attr( Options::OPT ); ?>[llm_concurrency]" value="<?php echo (int) ( $opts['llm_concurrency'] ?? 8 ); ?>" class="evos-input evos-mono" />
+										</div>
+									</div>
+									<div class="evos-checks-stack evos-mt-8">
+										<label><input type="checkbox" name="<?php echo esc_attr( Options::OPT ); ?>[multi_lang_requests]" value="1" <?php checked( 1, (int) ( $opts['multi_lang_requests'] ?? 1 ) ); ?> /> 多语种合并请求（一段原文一次请求返回全部目标语种，规则只发一次）</label>
+										<label><input type="checkbox" name="<?php echo esc_attr( Options::OPT ); ?>[prefetch_scheduled]" value="1" <?php checked( 1, (int) ( $opts['prefetch_scheduled'] ?? 1 ) ); ?> /> 定时发布文章提前翻译（仅「定时 / 未来发布」的文章会预翻，草稿永不预翻）</label>
 									</div>
 
 									<div class="evos-grid-2 evos-mt-10">

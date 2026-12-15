@@ -608,6 +608,17 @@ final class DomExtractor {
 			update_post_meta( $post_id, '_evot_last_total_segments', $total );
 		}
 
+		// v1.5.0 (C6): Persist a compact `[seg_hash => [ctx, source(, leaf_hashes)]]` segment index for full rendered pages so
+		// `/work/submit` + compact `/push` can resolve short ids and recompute coverage WITHOUT refetching the page.
+		// Only genuine full-page fetches (loopback/public) write it by default; local post_content HTML never overwrites it
+		// unless the caller explicitly opts in via `store_index => true` (e.g. scheduled pre-translation).
+		$storeIndex = array_key_exists( 'store_index', $options )
+			? ! empty( $options['store_index'] )
+			: in_array( $fetchSource, array( 'loopback', 'public' ), true );
+		if ( $storeIndex && $effectiveFetchOk && $post_id > 0 ) {
+			self::storeSegIndex( $post_id, $segments, $fetchSource );
+		}
+
 		$langStatus = array();
 		foreach ( $langs as $l ) {
 			$map       = BundleStore::loadRenderMap( $l, $post_id );
@@ -704,6 +715,183 @@ final class DomExtractor {
 			$result['raw_html'] = $html;
 		}
 		return $result;
+	}
+
+	/**
+	 * Build the compact segment index `[seg_hash => [ctx, source]]` (third element = leaf hashes when present).
+	 *
+	 * @param array<string,array<string,mixed>> $segments Output of `scanHtmlSegments()` (+ merged js_ui strings).
+	 * @return array<string,array<int,mixed>>
+	 */
+	public static function buildSegIndex( array $segments ): array {
+		$index = array();
+		foreach ( $segments as $hash => $seg ) {
+			if ( ! is_array( $seg ) ) {
+				continue;
+			}
+			$h = (string) ( $seg['seg_hash'] ?? $hash );
+			if ( 1 !== preg_match( '/^[a-f0-9]{40}$/', $h ) ) {
+				continue;
+			}
+			$row = array( (string) ( $seg['ctx'] ?? 'body' ), (string) ( $seg['source'] ?? '' ) );
+			if ( ! empty( $seg['leaf_hashes'] ) && is_array( $seg['leaf_hashes'] ) ) {
+				$row[] = array_values( $seg['leaf_hashes'] );
+			}
+			$index[ $h ] = $row;
+		}
+		return $index;
+	}
+
+	/**
+	 * Persist `_evot_seg_index` (+ `_evot_seg_index_at` freshness stamp and `_evot_seg_index_source`) only when changed.
+	 *
+	 * @param int                               $post_id  Post ID (> 0).
+	 * @param array<string,array<string,mixed>> $segments Extracted segments.
+	 * @param string                            $source   Fetch source (`loopback`, `public`, `raw_html`, `local_scheduled`, etc.).
+	 * @return bool True when meta was (re)written.
+	 */
+	public static function storeSegIndex( int $post_id, array $segments, string $source = '' ): bool {
+		if ( $post_id <= 0 || ! function_exists( 'update_post_meta' ) ) {
+			return false;
+		}
+		$index = self::buildSegIndex( $segments );
+		if ( empty( $index ) ) {
+			return false;
+		}
+		$now = function_exists( 'current_time' ) ? (string) current_time( 'mysql' ) : gmdate( 'Y-m-d H:i:s' );
+		$old = function_exists( 'get_post_meta' ) ? get_post_meta( $post_id, '_evot_seg_index', true ) : '';
+		// Always refresh the freshness stamp and source (cheap scalars) so `/work` knows the index reflects the latest render.
+		update_post_meta( $post_id, '_evot_seg_index_at', $now );
+		if ( '' !== $source ) {
+			update_post_meta( $post_id, '_evot_seg_index_source', $source );
+		}
+		if ( is_array( $old ) && $old === $index ) {
+			return false;
+		}
+		update_post_meta( $post_id, '_evot_seg_index', $index );
+		return true;
+	}
+
+	/**
+	 * Load the stored segment index source (`loopback` | `public` | `raw_html` | `local_scheduled` | `local_fallback` | '').
+	 */
+	public static function loadSegIndexSource( int $post_id ): string {
+		if ( 0 === $post_id ) {
+			$post_id = (int) get_option( 'page_on_front', 0 );
+		}
+		if ( $post_id <= 0 || ! function_exists( 'get_post_meta' ) ) {
+			return '';
+		}
+		return (string) get_post_meta( $post_id, '_evot_seg_index_source', true );
+	}
+
+	/**
+	 * Whether a segment index source represents partial/local HTML that MUST NOT be used to write `coverage.php`
+	 * or satisfy full-page checks for published posts.
+	 */
+	public static function isPartialIndexSource( string $source ): bool {
+		return in_array( $source, array( 'local_scheduled', 'local_fallback' ), true );
+	}
+
+	/**
+	 * Load the stored compact segment index for a post (front-page alias aware). Empty array when never indexed.
+	 *
+	 * @return array<string,array<int,mixed>>
+	 */
+	public static function loadSegIndex( int $post_id ): array {
+		if ( 0 === $post_id ) {
+			$post_id = (int) get_option( 'page_on_front', 0 );
+		}
+		if ( $post_id <= 0 || ! function_exists( 'get_post_meta' ) ) {
+			return array();
+		}
+		$idx = get_post_meta( $post_id, '_evot_seg_index', true );
+		return is_array( $idx ) ? $idx : array();
+	}
+
+	/**
+	 * Per-language dirty hash lists computed purely from the stored index + compiled render maps (0 HTTP, 0 DOM scan).
+	 *
+	 * @param int               $post_id Post ID.
+	 * @param array<int,string> $langs   Target languages.
+	 * @return array{total:int,dirty:array<string,array<int,string>>,translated:array<string,int>}|null Null when no index.
+	 */
+	public static function dirtyFromIndex( int $post_id, array $langs ): ?array {
+		$index = self::loadSegIndex( $post_id );
+		if ( empty( $index ) ) {
+			return null;
+		}
+		$dirty = array();
+		$done  = array();
+		foreach ( $langs as $lang ) {
+			$lang           = (string) $lang;
+			$map            = BundleStore::loadRenderMap( $lang, $post_id );
+			$dirty[ $lang ] = array();
+			$done[ $lang ]  = 0;
+			foreach ( $index as $hash => $row ) {
+				$hash = (string) $hash;
+				if ( isset( $map[ $hash ] ) && '' !== trim( (string) $map[ $hash ] ) ) {
+					++$done[ $lang ];
+				} elseif ( ! empty( $row[2] ) && is_array( $row[2] ) && self::areAllLeavesTranslated( $row[2], $map ) ) {
+					++$done[ $lang ];
+				} else {
+					$dirty[ $lang ][] = $hash;
+				}
+			}
+		}
+		return array(
+			'total'      => count( $index ),
+			'dirty'      => $dirty,
+			'translated' => $done,
+		);
+	}
+
+	/**
+	 * C6: Coverage for `(post_id, lang)` computed from `_evot_seg_index` without refetching the page.
+	 *
+	 * @return array{total:int,translated:int,pct:float,dirty:int}|null Null when the post was never indexed.
+	 */
+	public static function coverageFromIndex( int $post_id, string $lang ): ?array {
+		$lang = sanitize_key( $lang );
+		$res  = self::dirtyFromIndex( $post_id, array( $lang ) );
+		if ( null === $res || $res['total'] <= 0 ) {
+			return null;
+		}
+		$total = (int) $res['total'];
+		$done  = (int) ( $res['translated'][ $lang ] ?? 0 );
+		return array(
+			'total'      => $total,
+			'translated' => $done,
+			'pct'        => round( ( $done / $total ) * 100, 1 ),
+			'dirty'      => max( 0, $total - $done ),
+		);
+	}
+
+	/**
+	 * Recompute coverage from the stored index and persist it into `coverage.php` (no refetch).
+	 *
+	 * @param int               $post_id Post ID.
+	 * @param array<int,string> $langs   Languages (empty = all target languages).
+	 * @return array<string,array{total:int,translated:int,pct:float,dirty:int}> Per-language results (langs without index omitted).
+	 */
+	public static function updateCoverageFromIndex( int $post_id, array $langs = array() ): array {
+		$langs = $langs ? $langs : Options::targetLangs();
+		$out   = array();
+		if ( 0 === $post_id ) {
+			$post_id = (int) get_option( 'page_on_front', 0 );
+		}
+		if ( $post_id <= 0 || self::isPartialIndexSource( self::loadSegIndexSource( $post_id ) ) ) {
+			return $out;
+		}
+		foreach ( $langs as $lang ) {
+			$cov = self::coverageFromIndex( $post_id, (string) $lang );
+			if ( null === $cov ) {
+				continue;
+			}
+			BundleStore::updateCoverage( (string) $lang, $post_id, (float) $cov['pct'] );
+			$out[ (string) $lang ] = $cov;
+		}
+		return $out;
 	}
 
 	/**
@@ -1011,6 +1199,191 @@ final class DomExtractor {
 	}
 
 	/**
+	 * Compute the exact loopback/public fetch tiers (URL, headers, timeouts) used by the internal fetcher (v1.5.0).
+	 * Single source of truth shared by `fetchInternalHtmlDetailed()` and `buildFetchRequest()` (curl_multi callers).
+	 *
+	 * @return array{fetch_url:string,tiers:array<int,array<string,mixed>>}
+	 */
+	private static function fetchPlan( string $targetUrl, bool $disableTranslation, int $post_id = 0 ): array {
+		$qArgs = array( 'noec' => '1' );
+		if ( $disableTranslation ) {
+			$qArgs['noevot'] = '1';
+		}
+		$fetchUrl = add_query_arg( $qArgs, $targetUrl );
+
+		$timeout = (int) Options::get( 'fetch_timeout', 30 );
+		if ( function_exists( 'apply_filters' ) ) {
+			$timeout = (int) apply_filters( 'evot_fetch_timeout', $timeout, $targetUrl, $post_id );
+		}
+		$timeout = max( 10, min( 120, $timeout ) );
+
+		$host   = (string) parse_url( $fetchUrl, PHP_URL_HOST );
+		$scheme = strtolower( (string) parse_url( $fetchUrl, PHP_URL_SCHEME ) );
+		$port   = parse_url( $fetchUrl, PHP_URL_PORT );
+		$path   = (string) parse_url( $fetchUrl, PHP_URL_PATH );
+		$query  = (string) parse_url( $fetchUrl, PHP_URL_QUERY );
+		$ua     = 'EvolutionTranslate-Extractor/' . EVOT_VERSION;
+
+		$tiers        = array();
+		$loopbackDown = function_exists( 'get_transient' ) && get_transient( 'evot_loopback_down' );
+		if ( ! $loopbackDown && '' !== $host && null === $port && ! in_array( $host, array( '127.0.0.1', 'localhost' ), true ) ) {
+			$tiers[] = array(
+				'source'          => 'loopback',
+				'url'             => 'http://127.0.0.1' . ( '' !== $path ? $path : '/' ) . ( '' !== $query ? '?' . $query : '' ),
+				'headers'         => array(
+					'Host'              => $host,
+					'X-Forwarded-Proto' => '' !== $scheme ? $scheme : 'https',
+					'User-Agent'        => $ua,
+				),
+				'timeout'         => $timeout,
+				'connect_timeout' => 3,
+				'redirection'     => 0,
+				'sslverify'       => false,
+			);
+		}
+		$tiers[] = array(
+			'source'          => 'public',
+			'url'             => $fetchUrl,
+			'headers'         => array(
+				'User-Agent' => $ua,
+			),
+			'timeout'         => max( 30, $timeout ),
+			'connect_timeout' => 10,
+			'redirection'     => 2,
+			'sslverify'       => false,
+		);
+		foreach ( $tiers as &$t ) {
+			$lines = array();
+			foreach ( $t['headers'] as $hk => $hv ) {
+				$lines[] = $hk . ': ' . $hv;
+			}
+			$t['curl_headers'] = $lines;
+		}
+		unset( $t );
+
+		return array(
+			'fetch_url' => $fetchUrl,
+			'tiers'     => $tiers,
+		);
+	}
+
+	/**
+	 * Set the 5-minute loopback negative cache when a loopback transport error means the socket is unreachable.
+	 * Public so concurrent (curl_multi) fetchers can report their own transport errors (v1.5.0).
+	 */
+	public static function noteLoopbackFailure( string $error ): void {
+		if ( function_exists( 'set_transient' ) && preg_match( '/refused|could not connect|couldn\'t connect|failed to connect|connection timed out|network is unreachable|cannot assign/i', $error ) ) {
+			set_transient( 'evot_loopback_down', 1, 300 );
+		}
+	}
+
+	/**
+	 * C6: Describe how to fetch a post's clean source-language HTML (same loopback/public tiers, headers and timeouts
+	 * as the internal fetcher) so callers can run many fetches concurrently (e.g. curl_multi) and then hand each body
+	 * to `acceptFetchedHtml()`. Try `tiers` in order; `url`/`headers` mirror the first tier.
+	 *
+	 * @return array<string,mixed> `ok`, `post_id`, `expected_url`, `url`, `headers`, `curl_headers`, `source`, `timeout`,
+	 *                             `connect_timeout`, `redirection`, `sslverify`, `tiers`, `error`.
+	 */
+	public static function buildFetchRequest( int $post_id ): array {
+		if ( 0 === $post_id ) {
+			$frontId = (int) get_option( 'page_on_front', 0 );
+			if ( $frontId > 0 ) {
+				$post_id = $frontId;
+			}
+		}
+		$url    = $post_id > 0 ? (string) get_permalink( $post_id ) : home_url( '/' );
+		$srcUrl = Router::urlForLang( $url, Router::sourceLang() );
+		$base   = array(
+			'ok'           => false,
+			'post_id'      => $post_id,
+			'expected_url' => $srcUrl,
+			'url'          => '',
+			'headers'      => array(),
+			'curl_headers' => array(),
+			'source'       => 'failed',
+			'tiers'        => array(),
+			'error'        => '',
+		);
+		if ( '' === $url || ! self::isSameOriginUrl( $srcUrl ) ) {
+			$base['error'] = 'Off-origin URL blocked by same-origin guard.';
+			return $base;
+		}
+		$plan  = self::fetchPlan( $srcUrl, true, $post_id );
+		$first = $plan['tiers'][0];
+		return array_merge(
+			$base,
+			array(
+				'ok'              => true,
+				'url'             => $first['url'],
+				'headers'         => $first['headers'],
+				'curl_headers'    => $first['curl_headers'],
+				'source'          => $first['source'],
+				'timeout'         => $first['timeout'],
+				'connect_timeout' => $first['connect_timeout'],
+				'redirection'     => $first['redirection'],
+				'sslverify'       => false,
+				'tiers'           => $plan['tiers'],
+			)
+		);
+	}
+
+	/**
+	 * C6: Validate an externally fetched (e.g. curl_multi) response with the same rules as the internal fetcher:
+	 * HTTP 200, non-empty body, and full identity verification (404 / WAF challenge / login wall / wrong vhost / redirect).
+	 *
+	 * @param int    $post_id   Post ID the body is expected to belong to (0 = homepage).
+	 * @param string $url       URL that was actually requested (loopback `127.0.0.1` or public).
+	 * @param int    $http_code Final HTTP status code (0 for transport errors).
+	 * @param string $body      Response body.
+	 * @return array{ok:bool,html:string,source:string,error:string,http_code:int}
+	 */
+	public static function acceptFetchedHtml( int $post_id, string $url, int $http_code, string $body ): array {
+		$host     = strtolower( (string) parse_url( $url, PHP_URL_HOST ) );
+		$isLoop   = in_array( $host, array( '127.0.0.1', 'localhost' ), true );
+		$source   = $isLoop ? 'loopback' : 'public';
+		if ( 0 === $post_id ) {
+			$post_id = (int) get_option( 'page_on_front', 0 );
+		}
+		if ( $post_id > 0 ) {
+			$expected = Router::urlForLang( (string) get_permalink( $post_id ), Router::sourceLang() );
+		} elseif ( $isLoop ) {
+			$loopPath = (string) parse_url( $url, PHP_URL_PATH );
+			$expected = home_url( '' !== $loopPath ? $loopPath : '/' );
+		} else {
+			$expected = (string) preg_replace( '/[?#].*$/', '', $url );
+		}
+		$fail = static function ( string $err ) use ( $source, $http_code ): array {
+			return array(
+				'ok'        => false,
+				'html'      => '',
+				'source'    => 'failed',
+				'error'     => $source . ': ' . $err,
+				'http_code' => $http_code,
+			);
+		};
+		if ( ! $isLoop && ! self::isSameOriginUrl( $url ) ) {
+			return $fail( 'off-origin URL blocked by same-origin guard' );
+		}
+		if ( 200 !== $http_code ) {
+			return $fail( 'HTTP ' . $http_code );
+		}
+		if ( '' === trim( $body ) ) {
+			return $fail( 'empty HTTP 200 body' );
+		}
+		if ( ! self::verifyFetchedIdentity( $body, $post_id, $expected ) ) {
+			return $fail( 'identity mismatch (wrong vhost, error/challenge page, or unexpected redirect)' );
+		}
+		return array(
+			'ok'        => true,
+			'html'      => $body,
+			'source'    => $source,
+			'error'     => '',
+			'http_code' => 200,
+		);
+	}
+
+	/**
 	 * Shared same-origin internal HTML fetcher (loopback-first with fast 3s connect timeout, negative cache,
 	 * identity verification on both tiers, & public fallback) (v1.4.4).
 	 *
@@ -1036,35 +1409,23 @@ final class DomExtractor {
 			);
 		}
 
-		$qArgs = array( 'noec' => '1' );
-		if ( $disableTranslation ) {
-			$qArgs['noevot'] = '1';
+		$plan     = self::fetchPlan( $targetUrl, $disableTranslation, $post_id );
+		$tiers    = array();
+		foreach ( $plan['tiers'] as $tierDef ) {
+			$tiers[ $tierDef['source'] ] = $tierDef;
 		}
-		$fetchUrl = add_query_arg( $qArgs, $targetUrl );
-
-		$timeout = (int) Options::get( 'fetch_timeout', 30 );
-		if ( function_exists( 'apply_filters' ) ) {
-			$timeout = (int) apply_filters( 'evot_fetch_timeout', $timeout, $targetUrl, $post_id );
-		}
-		$timeout = max( 10, min( 120, $timeout ) );
-
-		$host   = (string) parse_url( $fetchUrl, PHP_URL_HOST );
-		$scheme = strtolower( (string) parse_url( $fetchUrl, PHP_URL_SCHEME ) );
-		$port   = parse_url( $fetchUrl, PHP_URL_PORT );
-		$path   = (string) parse_url( $fetchUrl, PHP_URL_PATH );
-		$query  = (string) parse_url( $fetchUrl, PHP_URL_QUERY );
-
 		$errors   = array();
 		$lastCode = 0;
 
 		// Tier 1: Fast internal container/Apache loopback when running on standard 80/443 without custom port
 		// (skipped for 5 min if loopback connection was recently refused).
-		$loopbackDown = function_exists( 'get_transient' ) && get_transient( 'evot_loopback_down' );
-		if ( ! $loopbackDown && '' !== $host && null === $port && ! in_array( $host, array( '127.0.0.1', 'localhost' ), true ) ) {
-			$localUrl  = 'http://127.0.0.1' . ( '' !== $path ? $path : '/' ) . ( '' !== $query ? '?' . $query : '' );
-			$curlCb    = static function ( $handle ): void {
+		if ( isset( $tiers['loopback'] ) ) {
+			$loopTier  = $tiers['loopback'];
+			$localUrl  = $loopTier['url'];
+			$connTo    = (int) $loopTier['connect_timeout'];
+			$curlCb    = static function ( $handle ) use ( $connTo ): void {
 				if ( defined( 'CURLOPT_CONNECTTIMEOUT' ) && function_exists( 'curl_setopt' ) ) {
-					@curl_setopt( $handle, CURLOPT_CONNECTTIMEOUT, 3 );
+					@curl_setopt( $handle, CURLOPT_CONNECTTIMEOUT, $connTo );
 				}
 			};
 			$hookedCurl = function_exists( 'add_action' ) && function_exists( 'remove_action' );
@@ -1075,14 +1436,10 @@ final class DomExtractor {
 				$localResp = wp_remote_get(
 					$localUrl,
 					array(
-						'timeout'     => $timeout,
-						'redirection' => 0,
+						'timeout'     => $loopTier['timeout'],
+						'redirection' => $loopTier['redirection'],
 						'sslverify'   => false,
-						'headers'     => array(
-							'Host'              => $host,
-							'X-Forwarded-Proto' => '' !== $scheme ? $scheme : 'https',
-							'User-Agent'        => 'EvolutionTranslate-Extractor/' . EVOT_VERSION,
-						),
+						'headers'     => $loopTier['headers'],
 					)
 				);
 			} finally {
@@ -1094,9 +1451,7 @@ final class DomExtractor {
 			if ( is_wp_error( $localResp ) ) {
 				$lErr     = $localResp->get_error_message();
 				$errors[] = 'loopback: ' . $lErr;
-				if ( function_exists( 'set_transient' ) && preg_match( '/refused|could not connect|couldn\'t connect|failed to connect|connection timed out|network is unreachable|cannot assign/i', $lErr ) ) {
-					set_transient( 'evot_loopback_down', 1, 300 );
-				}
+				self::noteLoopbackFailure( $lErr );
 			} else {
 				$lastCode  = (int) wp_remote_retrieve_response_code( $localResp );
 				$localBody = (string) wp_remote_retrieve_body( $localResp );
@@ -1120,15 +1475,14 @@ final class DomExtractor {
 		}
 
 		// Tier 2: Public URL fallback with generous timeout & full identity verification.
-		$resp = wp_remote_get(
-			$fetchUrl,
+		$pubTier = $tiers['public'];
+		$resp    = wp_remote_get(
+			$pubTier['url'],
 			array(
-				'timeout'     => max( 30, $timeout ),
-				'redirection' => 2,
+				'timeout'     => $pubTier['timeout'],
+				'redirection' => $pubTier['redirection'],
 				'sslverify'   => false,
-				'headers'     => array(
-					'User-Agent' => 'EvolutionTranslate-Extractor/' . EVOT_VERSION,
-				),
+				'headers'     => $pubTier['headers'],
 			)
 		);
 		if ( is_wp_error( $resp ) ) {
