@@ -7,7 +7,7 @@
  *  - Self-referencing localized `<link rel="canonical">` (WP core + Rank Math + Yoast filters)
  *  - Localized OpenGraph `og:locale` & `og:url`
  *  - Built-in Architectural RTL typography & zero-letter-spacing guard (`IBM Plex Sans Arabic`)
- *  - Rank Math & WP Core XML Sitemap multilingual URL injection
+ *  - Rank Math, Yoast SEO & WP Core XML Sitemap multilingual URL injection
  *
  * @package EvolutionTranslate
  */
@@ -38,10 +38,11 @@ final class SeoHead {
 		add_filter( 'rank_math/frontend/canonical', array( __CLASS__, 'filterCanonical' ), 999 );
 		add_filter( 'wpseo_canonical', array( __CLASS__, 'filterCanonical' ), 999 );
 		add_filter( 'rank_math/opengraph/url', array( __CLASS__, 'filterCanonical' ), 999 );
+		add_filter( 'wpseo_opengraph_url', array( __CLASS__, 'filterCanonical' ), 999 );
 		add_filter( 'rank_math/opengraph/facebook/og_locale', array( __CLASS__, 'filterOgLocale' ), 999 );
 		add_filter( 'wpseo_locale', array( __CLASS__, 'filterOgLocale' ), 999 );
 
-		// Rank Math & WP Core XML Sitemap integration.
+		// Rank Math, Yoast SEO & WP Core XML Sitemap integration.
 		if ( Options::get( 'sitemap_multilang', 1 ) ) {
 			add_filter( 'rank_math/sitemap/entry', array( __CLASS__, 'tagSitemapEntry' ), 20, 3 );
 			add_filter( 'rank_math/sitemap/url', array( __CLASS__, 'appendRankMathMultilangUrls' ), 20, 2 );
@@ -155,12 +156,9 @@ final class SeoHead {
 		$postId       = self::currentResolvedPostId();
 		$skipHreflang = is_404() || is_search();
 
-		// Skip hreflang (but NEVER skip RTL CSS guard!) on pages explicitly marked noindex in Rank Math (e.g. `/thank-you/`).
-		if ( ! $skipHreflang && $postId > 0 ) {
-			$rmRobots = get_post_meta( $postId, 'rank_math_robots', true );
-			if ( is_array( $rmRobots ) && in_array( 'noindex', $rmRobots, true ) ) {
-				$skipHreflang = true;
-			}
+		// Skip hreflang (but NEVER skip RTL CSS guard!) on pages explicitly marked noindex in Rank Math or Yoast SEO (e.g. `/thank-you/`).
+		if ( ! $skipHreflang && self::isPostMarkedNoindex( $postId ) ) {
+			$skipHreflang = true;
 		}
 
 		// Q7: Only emit hreflang cluster if current request itself is indexable singular/front view (never emit hreflang on gated or untranslated archive pages!).
@@ -236,6 +234,24 @@ final class SeoHead {
 	}
 
 	/**
+	 * Whether a post is explicitly marked `noindex` in Rank Math or Yoast SEO post meta.
+	 */
+	public static function isPostMarkedNoindex( int $post_id ): bool {
+		if ( $post_id <= 0 || ! function_exists( 'get_post_meta' ) ) {
+			return false;
+		}
+		$rmRobots = get_post_meta( $post_id, 'rank_math_robots', true );
+		if ( is_array( $rmRobots ) && in_array( 'noindex', $rmRobots, true ) ) {
+			return true;
+		}
+		$yoastNoindex = get_post_meta( $post_id, '_yoast_wpseo_meta-robots-noindex', true );
+		if ( '1' === (string) $yoastNoindex ) {
+			return true;
+		}
+		return false;
+	}
+
+	/**
 	 * Tag a sitemap entry with `post_type` and `ID` so `appendRankMathMultilangUrls` can enforce excluded CPTs & 95% Gate.
 	 * Registered on both Rank Math `rank_math/sitemap/entry` and Yoast `wpseo_sitemap_entry` (wire-compatible signatures).
 	 *
@@ -260,13 +276,25 @@ final class SeoHead {
 	}
 
 	/**
-	 * Append localized `<url>` blocks into Rank Math XML sitemaps ONLY for verified indexable posts/pages/CPTs passing the 95% Indexation Gate (Q7).
+	 * Backward-compatible alias for `tagSitemapEntry()`.
+	 *
+	 * @param array<string,mixed>|false $url    Sitemap entry.
+	 * @param string                    $type   Entry type (`post`, `term`, `user`).
+	 * @param object                    $object Underlying WP_Post / WP_Term.
+	 * @return array<string,mixed>|false
+	 */
+	public static function filterRankMathSitemapEntry( $url, $type, $object ) {
+		return self::tagSitemapEntry( $url, $type, $object );
+	}
+
+	/**
+	 * Append localized `<url>` blocks into Rank Math & Yoast XML sitemaps ONLY for verified indexable posts/pages/CPTs passing the 95% Indexation Gate (Q7).
 	 *
 	 * @param string              $output Rendered `<url>...</url>` XML string.
 	 * @param array<string,mixed> $url    Entry array.
 	 */
 	public static function appendRankMathMultilangUrls( string $output, array $url ): string {
-		if ( empty( $url['loc'] ) ) {
+		if ( '' === trim( $output ) || empty( $url['loc'] ) || ! is_string( $url['loc'] ) ) {
 			return $output;
 		}
 		$targets = Options::targetLangs();
@@ -303,14 +331,24 @@ final class SeoHead {
 			}
 		}
 
-		if ( $postId > 0 && function_exists( 'get_post_meta' ) ) {
-			$rmRobots = get_post_meta( $postId, 'rank_math_robots', true );
-			if ( is_array( $rmRobots ) && in_array( 'noindex', $rmRobots, true ) ) {
-				return $output;
-			}
+		if ( self::isPostMarkedNoindex( $postId ) ) {
+			return $output;
 		}
 
-		$lastmod = ! empty( $url['mod'] ) ? "\t\t<lastmod>" . esc_html( (string) $url['mod'] ) . "</lastmod>\n" : '';
+		// Preserve W3C ISO-8601 <lastmod> already formatted by Rank Math / Yoast in `$output`, or normalize raw MySQL timestamps from `$url['mod']`.
+		$lastmodVal = '';
+		if ( preg_match( '#<lastmod>\s*([^<]+?)\s*</lastmod>#i', $output, $lmMatch ) ) {
+			$lastmodVal = trim( (string) $lmMatch[1] );
+		} elseif ( ! empty( $url['mod'] ) ) {
+			$rawMod = trim( (string) $url['mod'] );
+			if ( 1 === preg_match( '/^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}$/', $rawMod ) ) {
+				$ts         = strtotime( $rawMod . ' UTC' );
+				$lastmodVal = ( false !== $ts ) ? gmdate( 'c', $ts ) : $rawMod;
+			} else {
+				$lastmodVal = $rawMod;
+			}
+		}
+		$lastmod = '' !== $lastmodVal ? "\t\t<lastmod>" . esc_html( $lastmodVal ) . "</lastmod>\n" : '';
 		$extra   = '';
 
 		foreach ( $targets as $code ) {
@@ -373,6 +411,9 @@ final class SeoHead {
 		echo '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' . "\n";
 
 		foreach ( $posts as $p ) {
+			if ( self::isPostMarkedNoindex( (int) $p->ID ) ) {
+				continue;
+			}
 			$perm = (string) get_permalink( $p->ID );
 			$mod  = mysql2date( 'c', $p->post_modified_gmt ? $p->post_modified_gmt : $p->post_modified, false );
 			foreach ( $targets as $code ) {

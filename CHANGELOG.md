@@ -2,6 +2,19 @@
 
 All notable changes to **EvolutionTranslate** are documented in this file.
 
+## [1.4.5] - 2026-12-15
+
+### Added & Hardened (Yoast SEO Sitemap Integration & Production Hardening — PR #1 by `@dcwml`)
+- **Native Yoast SEO XML Sitemap Injection (`SeoHead`)**:
+  - Registered `SeoHead::tagSitemapEntry()` & `SeoHead::appendRankMathMultilangUrls()` on Yoast's `wpseo_sitemap_entry` and `wpseo_sitemap_url` filters (shared wire contract with Rank Math, strictly filtered by the 95% Indexation Gate and excluded CPTs), while keeping `filterRankMathSitemapEntry()` as a backward-compatible alias.
+  - Suppressed the standalone `/?evot_sitemap=1` `robots.txt` fallback line when Yoast SEO (`WPSEO_VERSION`) is active.
+  - Added `wpseo_opengraph_url` localization alongside `wpseo_canonical` and `wpseo_locale`.
+- **Yoast Sitemap Production Hardening (`SeoHead`, `CacheBridge`, `Admin`)**:
+  - Preserved W3C ISO-8601 `<lastmod>` dates already formatted in `$output` (and normalized raw MySQL space-separated `$url['mod']` fallback timestamps to UTC ISO-8601) so Yoast multilingual `<url>` entries never trigger Google Search Console `Invalid date` warnings.
+  - Added unified `SeoHead::isPostMarkedNoindex()` checking both Rank Math `rank_math_robots` and Yoast `_yoast_wpseo_meta-robots-noindex = '1'` across `hreflang`, Rank Math/Yoast sitemaps, and the standalone `/?evot_sitemap=1` fallback; guarded empty suppressed `<url>` outputs.
+  - Synced `WPSEO_Sitemaps_Cache` fail-open (`method_exists` + `try/catch`) across both `CacheBridge::purgePost()` (independent of `cache_synergy`) and `CacheBridge::flushAll()` / `purgeAll()` (without duplicate `clear()` calls).
+  - Updated WP Admin Tab 4 Sitemap label to reflect Rank Math / Yoast SEO support and expanded portable test suite to **530 assertions**.
+
 ## [1.4.4] - 2026-12-12
 
 ### Fixed & Improved (Deep Reliability Audit, Concurrency Hardening & Performance)

@@ -4,7 +4,7 @@ Tags: translation, multilingual, seo, hreflang, ai-localization
 Requires at least: 5.8
 Tested up to: 6.8
 Requires PHP: 7.4
-Stable tag: 1.4.4
+Stable tag: 1.4.5
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -15,6 +15,10 @@ AI-native whole-page semantic localization engine with O(1) compiled PHP snapsho
 EvolutionTranslate replaces bloated legacy translation plugins with an O(1) zero-SQL compiled snapshot architecture, whole-sentence inline-tag reordering, a 95% Readiness Indexation Gate, Contact Form 7 inquiry language attribution, and native EvolutionCache synergy.
 
 == Changelog ==
+
+= 1.4.5 =
+* Added native Yoast SEO XML Sitemap integration (PR #1 by @dcwml): injects 95%-gate-verified multilingual URLs via `wpseo_sitemap_entry` / `wpseo_sitemap_url`, suppresses standalone `/?evot_sitemap=1` `robots.txt` fallback when Yoast is active, and syncs `WPSEO_Sitemaps_Cache` fail-open across both `CacheBridge::purgePost()` (cache_synergy-independent) and `CacheBridge::flushAll()`.
+* Hardened Yoast SEO compatibility: preserved W3C ISO-8601 `<lastmod>` formatting (normalizing raw MySQL timestamps), respected Yoast `_yoast_wpseo_meta-robots-noindex` across `hreflang` and all sitemaps, localized `wpseo_opengraph_url`, kept backward-compatible `filterRankMathSitemapEntry()` alias, and expanded tests to 530 assertions.
 
 = 1.4.4 =
 * Fixed slow-site / Elementor coverage-0 noindex deadlock: `extractBundle()` exposes explicit `fetch_ok` (strictly excluding `total=0` and `suspicious_drop`), `fetch_source`, `fetch_error`, `stale`, `total_segments`/`translated_segments`, and returns `coverage_pct: null` (never fake `0` or injected `js_ui` on failed fetches).

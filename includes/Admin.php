@@ -663,7 +663,7 @@ final class Admin {
 						<div class="evos-card evos-mt-14" id="evotAuditCard" data-audit-status="<?php echo esc_attr( $auStatus ); ?>">
 							<div class="evos-card__head">
 								<div>
-									<h2>全站漏翻与 data-* 属性体检中心（v1.4.4）</h2>
+									<h2>全站漏翻与 data-* 属性体检中心（v1.4.5）</h2>
 									<p class="evos-hint">插件升级后自动异步分片巡检（打开本页自动每 2 秒静默推进直至完成），仅 A 类待译页标红；B 类经外语页二次核验消误报并默认折叠展示。</p>
 								</div>
 								<span class="evos-chip" id="evotAuditStatusChip">
@@ -1111,7 +1111,7 @@ final class Admin {
 										<label><input type="checkbox" name="<?php echo esc_attr( Options::OPT ); ?>[seo_translate_meta]" value="1" <?php checked( 1, (int) $opts['seo_translate_meta'] ); ?> /> 自动翻译页面 <code>&lt;title&gt;</code>、<code>meta description</code> 与 OpenGraph 标题描述</label>
 										<label><input type="checkbox" name="<?php echo esc_attr( Options::OPT ); ?>[seo_translate_jsonld]" value="1" <?php checked( 1, (int) $opts['seo_translate_jsonld'] ); ?> /> 自动本地化 <code>FAQPage</code> / <code>Product</code> / <code>BreadcrumbList</code> JSON-LD</label>
 										<label><input type="checkbox" name="<?php echo esc_attr( Options::OPT ); ?>[seo_translate_alt]" value="1" <?php checked( 1, (int) $opts['seo_translate_alt'] ); ?> /> 自动母语化图片 <code>alt</code> 与输入框 <code>placeholder</code></label>
-										<label><input type="checkbox" name="<?php echo esc_attr( Options::OPT ); ?>[sitemap_multilang]" value="1" <?php checked( 1, (int) $opts['sitemap_multilang'] ); ?> /> 自动将完稿外语 URL 注入 Rank Math / 站点 XML Sitemap</label>
+										<label><input type="checkbox" name="<?php echo esc_attr( Options::OPT ); ?>[sitemap_multilang]" value="1" <?php checked( 1, (int) $opts['sitemap_multilang'] ); ?> /> 自动将完稿外语 URL 注入 Rank Math / Yoast SEO / 站点 XML Sitemap</label>
 										<label><input type="checkbox" name="<?php echo esc_attr( Options::OPT ); ?>[rtl_auto_fix]" value="1" <?php checked( 1, (int) $opts['rtl_auto_fix'] ); ?> /> 阿语/希伯来语自动开启 RTL 排版护栏（清零字距 + 国际电话 <code>&lt;bdi&gt;</code> 防倒置）</label>
 										<label><input type="checkbox" name="<?php echo esc_attr( Options::OPT ); ?>[cache_synergy]" value="1" <?php checked( 1, (int) $opts['cache_synergy'] ); ?> /> 译文更新后自动精准刷新 EvolutionCache 对应 URL 缓存</label>
 										<label><input type="checkbox" name="<?php echo esc_attr( Options::OPT ); ?>[github_updates]" value="1" <?php checked( 1, (int) $opts['github_updates'] ); ?> /> 启用 GitHub 官方 Release 免授权码一键自动更新</label>

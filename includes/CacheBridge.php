@@ -44,6 +44,26 @@ final class CacheBridge {
 	}
 
 	/**
+	 * Fail-open invalidation for Yoast SEO XML sitemap caches (`WPSEO_Sitemaps_Cache`).
+	 */
+	private static function invalidateYoastSitemapCache( int $post_id = 0 ): void {
+		if ( ! class_exists( '\\WPSEO_Sitemaps_Cache' ) ) {
+			return;
+		}
+		try {
+			if ( $post_id <= 0 ) {
+				if ( method_exists( '\\WPSEO_Sitemaps_Cache', 'clear' ) ) {
+					\WPSEO_Sitemaps_Cache::clear();
+				}
+			} elseif ( method_exists( '\\WPSEO_Sitemaps_Cache', 'invalidate_post' ) ) {
+				\WPSEO_Sitemaps_Cache::invalidate_post( $post_id );
+			}
+		} catch ( \Throwable $e ) {
+			// Fail-open.
+		}
+	}
+
+	/**
 	 * Precision-purge translated URLs for a specific post (or entire site if $post_id === 0).
 	 *
 	 * @param int               $post_id Post ID (0 = full site flush).
@@ -51,17 +71,16 @@ final class CacheBridge {
 	 * @return array<int,string> Purged absolute URLs (empty when full-site flush or cache synergy disabled).
 	 */
 	public static function purgePost( int $post_id = 0, array $langs = array() ): array {
+		$cacheSynergy = (bool) Options::get( 'cache_synergy', 1 );
+
 		// Sitemap XML freshness is SEO correctness, not a page-cache preference: sync Yoast sitemap caches
 		// even when cache_synergy is off, so freshly-completed translations appear on the next sitemap render.
-		if ( class_exists( '\\WPSEO_Sitemaps_Cache' ) ) {
-			if ( $post_id <= 0 ) {
-				\WPSEO_Sitemaps_Cache::clear();
-			} else {
-				\WPSEO_Sitemaps_Cache::invalidate_post( $post_id );
-			}
+		// When $post_id <= 0 and cache_synergy is on, flushAll() below runs the site-wide Yoast clear once.
+		if ( $post_id > 0 || ! $cacheSynergy ) {
+			self::invalidateYoastSitemapCache( $post_id );
 		}
 
-		if ( ! Options::get( 'cache_synergy', 1 ) ) {
+		if ( ! $cacheSynergy ) {
 			return array();
 		}
 
@@ -121,6 +140,7 @@ final class CacheBridge {
 	 * Full page-cache flush across EvolutionCache & object cache.
 	 */
 	public static function flushAll(): void {
+		self::invalidateYoastSitemapCache( 0 );
 		if ( class_exists( '\\FeatherCache\\CacheStore' ) && method_exists( '\\FeatherCache\\CacheStore', 'flush' ) ) {
 			try {
 				\FeatherCache\CacheStore::flush( false );

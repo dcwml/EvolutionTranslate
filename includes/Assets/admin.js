@@ -1,4 +1,4 @@
-/* EvolutionTranslate v1.4.4 — VI 2.0 Admin Console Controller (Zero external deps) */
+/* EvolutionTranslate v1.4.5 — VI 2.0 Admin Console Controller (Zero external deps) */
 (function () {
   'use strict';
 

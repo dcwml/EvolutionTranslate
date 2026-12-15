@@ -1,6 +1,6 @@
 <?php
 /**
- * Self-contained portable unit & pipeline test suite for EvolutionTranslate v1.4.4.
+ * Self-contained portable unit & pipeline test suite for EvolutionTranslate v1.4.5.
  * Runs in pure PHP 7.4+ without requiring a live MySQL instance (for CI & pre-packaging gates).
  */
 
@@ -8,7 +8,7 @@ declare(strict_types=1);
 
 define( 'ABSPATH', __DIR__ . '/' );
 define( 'WP_CONTENT_DIR', sys_get_temp_dir() . '/evot_test_wp_content_' . getmypid() );
-define( 'EVOT_VERSION', '1.4.4' );
+define( 'EVOT_VERSION', '1.4.5' );
 define( 'EVOT_FILE', dirname( __DIR__ ) . '/evolution-translate.php' );
 define( 'EVOT_DIR', dirname( __DIR__ ) . '/' );
 define( 'EVOT_CACHE_DIR', WP_CONTENT_DIR . '/cache/evolution-translate/' );
@@ -2782,7 +2782,7 @@ evot_assert( false !== strpos( $restSrc144, "'/recheck'" ) && false !== strpos( 
 $adminSrc144 = (string) file_get_contents( EVOT_DIR . 'includes/Admin.php' );
 evot_assert( false !== strpos( $adminSrc144, '[seo_translate_meta]' ), 'B1: Admin Tab 4 renders seo_translate_meta checkbox matching _evot_tab_fields' );
 evot_assert( false !== strpos( $adminSrc144, '[fetch_timeout]' ) && false !== strpos( $adminSrc144, '[trust_cloudflare_ip]' ), 'B1/N10: Admin UI exposes fetch_timeout and trust_cloudflare_ip controls' );
-evot_assert( false !== strpos( $adminSrc144, '体检中心（v1.4.4）' ), 'B1: Admin Audit card version label updated to v1.4.4' );
+evot_assert( false !== strpos( $adminSrc144, '体检中心（v' . EVOT_VERSION . '）' ), 'B1: Admin Audit card version label matches EVOT_VERSION' );
 
 \EvolutionTranslate\Options::patch( array( 'target_langs' => array( 'es', 'fr' ), 'auto_translate_types' => array( 'post', 'page' ), 'seo_translate_meta' => 1 ) );
 $formSaveEmpty = \EvolutionTranslate\Options::sanitize(
@@ -3482,7 +3482,7 @@ evot_assert( true === $mismatchCaught, '37h: Hardened mock wpdb::prepare() rejec
 
 unset( $GLOBALS['_evot_mock_get_count'], $GLOBALS['wpdb'] );
 
-// 37i. Yoast SEO sitemap cache synergy: purgePost() syncs Yoast sitemap caches (SEO correctness, cache_synergy-independent).
+// 37i. Yoast SEO sitemap cache synergy & v1.4.5 hardening (ISO-8601 lastmod, Yoast noindex, flushAll, compat alias).
 if ( ! class_exists( 'WPSEO_Sitemaps_Cache' ) ) {
 	class WPSEO_Sitemaps_Cache {
 		public static $calls = array();
@@ -3501,7 +3501,60 @@ evot_assert( in_array( 'invalidate_post:42', WPSEO_Sitemaps_Cache::$calls, true 
 
 WPSEO_Sitemaps_Cache::$calls = array();
 \EvolutionTranslate\CacheBridge::purgePost( 0, array() );
-evot_assert( in_array( 'clear', WPSEO_Sitemaps_Cache::$calls, true ), 'purgePost(site-wide) clears all Yoast sitemap caches' );
+evot_assert( array( 'clear' ) === WPSEO_Sitemaps_Cache::$calls, 'purgePost(0) clears all Yoast sitemap caches exactly once' );
+
+// Verify Yoast sitemap cache still syncs when cache_synergy is disabled, and via purgeAll()/flushAll().
+$prevSynergy = \EvolutionTranslate\Options::get( 'cache_synergy', 1 );
+\EvolutionTranslate\Options::patch( array( 'cache_synergy' => 0 ) );
+WPSEO_Sitemaps_Cache::$calls = array();
+\EvolutionTranslate\CacheBridge::purgePost( 42, array() );
+evot_assert( array( 'invalidate_post:42' ) === WPSEO_Sitemaps_Cache::$calls, 'v1.4.5 purgePost(post) syncs Yoast sitemap cache even with cache_synergy=0' );
+WPSEO_Sitemaps_Cache::$calls = array();
+\EvolutionTranslate\CacheBridge::purgePost( 0, array() );
+evot_assert( array( 'clear' ) === WPSEO_Sitemaps_Cache::$calls, 'v1.4.5 purgePost(0) syncs Yoast sitemap cache even with cache_synergy=0' );
+\EvolutionTranslate\Options::patch( array( 'cache_synergy' => $prevSynergy ) );
+
+WPSEO_Sitemaps_Cache::$calls = array();
+\EvolutionTranslate\CacheBridge::purgeAll();
+evot_assert( array( 'clear' ) === WPSEO_Sitemaps_Cache::$calls, 'v1.4.5 purgeAll()/flushAll() also clears Yoast sitemap cache' );
+
+// Verify Yoast <lastmod> W3C ISO-8601 preservation (never emits raw MySQL space timestamp), empty output guard, Yoast noindex, & compat alias.
+\EvolutionTranslate\BundleStore::updateCoverage( 'es', 42, 100.0 );
+$yoastEntry = SeoHead::filterRankMathSitemapEntry(
+	array(
+		'loc' => 'https://example.com/modular-sofas/',
+		'mod' => '2026-12-12 05:00:00',
+	),
+	'post',
+	(object) array( 'ID' => 42, 'post_type' => 'page' )
+);
+evot_assert( 42 === (int) ( $yoastEntry['_evot_id'] ?? 0 ), 'v1.4.5 filterRankMathSitemapEntry() compat alias delegates to tagSitemapEntry()' );
+$yoastRendered = "\t<url>\n\t\t<loc>https://example.com/modular-sofas/</loc>\n\t\t<lastmod>2026-12-12T05:00:00+00:00</lastmod>\n\t</url>\n";
+$yoastXml      = SeoHead::appendRankMathMultilangUrls( $yoastRendered, $yoastEntry );
+evot_assert(
+	false !== strpos( $yoastXml, '<loc>https://example.com/es/modular-sofas/</loc>' )
+	&& false === strpos( $yoastXml, '<lastmod>2026-12-12 05:00:00</lastmod>' )
+	&& 2 === substr_count( $yoastXml, '<lastmod>2026-12-12T05:00:00+00:00</lastmod>' ),
+	'v1.4.5 Yoast sitemap multilingual <url> preserves W3C ISO-8601 <lastmod> instead of raw MySQL datetime'
+);
+$yoastFallbackXml = SeoHead::appendRankMathMultilangUrls( "<url><loc>https://example.com/modular-sofas/</loc></url>\n", $yoastEntry );
+evot_assert(
+	false !== strpos( $yoastFallbackXml, '<lastmod>2026-12-12T05:00:00+00:00</lastmod>' ),
+	'v1.4.5 Yoast sitemap normalizes raw MySQL mod fallback to ISO-8601 UTC'
+);
+evot_assert(
+	'' === SeoHead::appendRankMathMultilangUrls( '', $yoastEntry ),
+	'v1.4.5 suppressed empty sitemap <url> output does not append orphan foreign URLs'
+);
+
+$GLOBALS['_evot_mock_post_meta'][42]['_yoast_wpseo_meta-robots-noindex'] = '1';
+evot_assert( SeoHead::isPostMarkedNoindex( 42 ), 'v1.4.5 detects Yoast explicit _yoast_wpseo_meta-robots-noindex=1' );
+$yoastNoindexXml = SeoHead::appendRankMathMultilangUrls( $yoastRendered, $yoastEntry );
+evot_assert(
+	false === strpos( $yoastNoindexXml, '/es/modular-sofas/' ),
+	'v1.4.5 Yoast noindex post does not emit foreign URLs in sitemap'
+);
+unset( $GLOBALS['_evot_mock_post_meta'][42]['_yoast_wpseo_meta-robots-noindex'] );
 
 // Clean temporary test directory.
 $it = new RecursiveIteratorIterator(

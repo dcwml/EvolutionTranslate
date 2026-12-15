@@ -10,7 +10,7 @@
 [![WordPress](https://img.shields.io/badge/WordPress-5.8%2B-0f172a?style=flat-square)](https://wordpress.org/)
 [![PHP](https://img.shields.io/badge/PHP-7.4%2B-4f46e5?style=flat-square)](https://www.php.net/)
 [![Security](https://img.shields.io/badge/红队加固-5层REST防爆破%20%2B%20零XSS%20%2B%20SSRF锁-16a34a?style=flat-square)](./SECURITY.md)
-[![Tests](https://img.shields.io/badge/回归门禁-519%20项断言全通-09090b?style=flat-square)](#验证与开发)
+[![Tests](https://img.shields.io/badge/回归门禁-530%20项断言全通-09090b?style=flat-square)](#验证与开发)
 [![License](https://img.shields.io/badge/许可证-GPLv2%2B-64748b?style=flat-square)](./LICENSE)
 
 [核心优势对比](#为什么我们比市面上的多语言插件更好) ·
@@ -25,6 +25,17 @@
 ---
 
 **核心一句话**：把传统多语言插件的“碎词机翻 + 大表慢查询 + 拖垮 Google 收录”彻底重写——**前台 `0` 次 SQL 查询、整句级母语语序重排、未满 `95%` 自动防收录保护、静态页一次精翻永久锁死、日更博客全自动翻译，并通过开放 REST API 原生支持任意 AI 编程工具（Cursor / Claude Code / Codex / Windsurf / ZCode / Antigravity 等）一键零 API 费远程接管与每日定时增量巡检。**
+
+---
+
+## v1.4.5 更新说明（Yoast SEO 多语言 XML Sitemap 原生集成与生产加固 · 感谢 `@dcwml` PR #1）
+
+1. **Yoast SEO 多语言 XML Sitemap 原生接入与缓存联动**：
+   - 将多语 `<url>` 注入与 95% 完稿门禁共享接入 Yoast `wpseo_sitemap_entry` / `wpseo_sitemap_url`（保留 `filterRankMathSitemapEntry()` 向后兼容别名），在检测到 Yoast（`WPSEO_VERSION`）启用时自动隐藏独立 `/?evot_sitemap=1` `robots.txt` 兜底行；同步支持 `wpseo_opengraph_url` 定位；
+   - `CacheBridge::purgePost()`（不依赖 `cache_synergy` 开关）与 `CacheBridge::flushAll()` / `purgeAll()` 均采用 fail-open 方式联动刷新 `WPSEO_Sitemaps_Cache`，译文推回即刻反映到最新 Sitemap。
+2. **Yoast 生产边界加固（ISO-8601 `<lastmod>` + `noindex` 统一拦截）**：
+   - 优先复用 Yoast / Rank Math 已渲染的 W3C ISO-8601 `<lastmod>`（兜底自动转换 MySQL 空格时间戳），杜绝 Search Console 日期格式告警；
+   - 新增统一 `SeoHead::isPostMarkedNoindex()`，同时识别 Rank Math `rank_math_robots` 与 Yoast `_yoast_wpseo_meta-robots-noindex = '1'`，并跳过已被其他插件过滤为空的 `<url>` 项，回归测试扩充至 **530 项断言**。
 
 ---
 
@@ -262,7 +273,7 @@ wp evolutiontranslate rotate_key             # 一键轮换 REST API 接管密�
 
 ## 验证与开发
 
-本插件自带零外部依赖的回归测试套件（`v1.4.4` 共 **519 项断言**）：
+本插件自带零外部依赖的回归测试套件（`v1.4.5` 共 **530 项断言**）：
 
 ```bash
 php -l evolution-translate.php
