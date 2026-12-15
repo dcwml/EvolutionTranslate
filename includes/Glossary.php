@@ -189,7 +189,7 @@ final class Glossary {
 		}
 		$lines[] = 'Per-Language Register & Glossary:';
 		foreach ( $codes as $lc ) {
-			$lines[] = '[' . $lc . '] ' . self::langLabel( $lc );
+			$lines[] = '[' . $lc . ']';
 			$lines[] = '- Language Register & Idiom Guide: ' . self::languageStyleGuide( $lc );
 			$pairs = self::filterPairsForText( self::pairsForLang( $lc ), $relevantText );
 			if ( $pairs ) {

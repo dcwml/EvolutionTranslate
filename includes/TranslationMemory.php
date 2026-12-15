@@ -13,7 +13,8 @@
  * so the LLM only performs a minimal edit.
  *
  * Index: `{prefix}evot_tm (lang, seg_hash, skel_hash)` keyed `(lang, skel_hash)` — written by
- * `BundleStore::saveSegments()` and back-filled in bounded primary-key chunks. All lookups are indexed + LIMITed.
+ * `BundleStore::saveSegments()` and back-filled in bounded primary-key chunks (never-terminating cursor, so rows
+ * inserted by writers that bypass saveSegments() are indexed too). All lookups are indexed + LIMITed.
  *
  * @package EvolutionTranslate
  */
@@ -51,7 +52,7 @@ final class TranslationMemory {
 	/** Minimum Dice similarity for a fuzzy hint. */
 	const HINT_MIN_SCORE = 0.6;
 
-	/** Option holding the back-fill cursor (`-1` = completed). */
+	/** Option holding the back-fill cursor (last scanned segment id; a negative value disables back-fill). */
 	const BACKFILL_OPT = 'evot_tm_backfill_cursor';
 
 	/** Rows back-filled per opportunistic chunk inside autofill(). */
@@ -426,8 +427,8 @@ final class TranslationMemory {
 		$small  = strlen( $digits ) <= 6 ? (int) $digits : PHP_INT_MAX;
 
 		$noPlural = array( 'ja', 'zh', 'ko', 'th', 'vi', 'id', 'ms', 'lo', 'km', 'my' );
-		$oneOther = array( 'en', 'es', 'de', 'it', 'nl', 'sv', 'da', 'nb', 'no', 'nn', 'fi', 'el', 'hu', 'tr', 'bg', 'et', 'ca', 'eu', 'gl', 'af', 'sq', 'az', 'ka', 'kk', 'ky', 'mn', 'ur', 'sw' );
-		$zeroOne  = array( 'fr', 'pt', 'hi', 'bn', 'fa', 'am', 'gu', 'kn', 'mr', 'zu' );
+		$oneOther = array( 'en', 'es', 'de', 'it', 'pt', 'nl', 'sv', 'da', 'nb', 'no', 'nn', 'fi', 'el', 'hu', 'tr', 'bg', 'et', 'ca', 'eu', 'gl', 'af', 'sq', 'az', 'ka', 'kk', 'ky', 'mn', 'ur', 'sw' );
+		$zeroOne  = array( 'fr', 'hi', 'bn', 'fa', 'am', 'gu', 'kn', 'mr', 'zu' );
 
 		if ( in_array( $base, $noPlural, true ) ) {
 			return 'x';
@@ -713,7 +714,7 @@ final class TranslationMemory {
 		$limit  = max( 1, min( 5000, $limit ) );
 		$cursor = (int) get_option( self::BACKFILL_OPT, 0 );
 		if ( $cursor < 0 || ! is_object( $wpdb ) ) {
-			return array( 'scanned' => 0, 'indexed' => 0, 'done' => true );
+			return array( 'scanned' => 0, 'indexed' => 0, 'done' => true ); // Negative cursor = explicit opt-out.
 		}
 		$segTbl = $wpdb->prefix . 'evot_segments';
 		$rows   = $wpdb->get_results(
@@ -743,8 +744,12 @@ final class TranslationMemory {
 		foreach ( $byLang as $lc => $list ) {
 			$indexed += self::indexSegments( $lc, $list );
 		}
-		$done = count( $rows ) < $limit || $maxId <= $cursor;
-		update_option( self::BACKFILL_OPT, $done ? -1 : $maxId, false );
+		// The cursor never terminates: later rows written by paths that bypass saveSegments() (e.g. MigratorTrp)
+		// are picked up by the next cheap PK-range probe.
+		$done = count( $rows ) < $limit;
+		if ( $maxId > $cursor ) {
+			update_option( self::BACKFILL_OPT, $maxId, false );
+		}
 		return array( 'scanned' => count( $rows ), 'indexed' => $indexed, 'done' => $done );
 	}
 
@@ -757,7 +762,7 @@ final class TranslationMemory {
 	}
 
 	/**
-	 * Run at most one small back-fill chunk per request until the index is complete.
+	 * Run at most one small back-fill probe per request (one indexed PK-range query once caught up).
 	 */
 	private static function maybeBackfill(): void {
 		if ( self::$backfillRan ) {

@@ -145,9 +145,10 @@ evot_assert(
 	'v150-memory C1: multi-lang rules emit shared rules exactly once'
 );
 evot_assert(
-	false !== strpos( $v150memMulti, '[es] Spanish (' )
-		&& false !== strpos( $v150memMulti, '[fr] French (' )
-		&& false !== strpos( $v150memMulti, '[ru] Russian (' )
+	false !== strpos( $v150memMulti, "\n[es]\n- Language Register & Idiom Guide: " . V150MemGlossary::languageStyleGuide( 'es' ) )
+		&& false !== strpos( $v150memMulti, "\n[fr]\n" )
+		&& false !== strpos( $v150memMulti, "\n[ru]\n" )
+		&& false === strpos( $v150memMulti, '[es] ' ) && 1 === substr_count( $v150memMulti, V150MemGlossary::langLabel( 'es' ) )
 		&& false !== strpos( $v150memMulti, '- Language Register & Idiom Guide: ' . V150MemGlossary::languageStyleGuide( 'ru' ) )
 		&& false !== strpos( $v150memMulti, '"sofa" => "sofá"; "lead time" => "plazo de entrega"' )
 		&& false !== strpos( $v150memMulti, '"sofa" => "canapé"; "lead time" => "délai de fabrication"' )
@@ -338,7 +339,7 @@ evot_assert(
 		&& 'one' === V150MemTM::pluralCategory( 'fr', '0' ) && 'one' === V150MemTM::pluralCategory( 'en', '1' ) && 'other' === V150MemTM::pluralCategory( 'es', '1,200' )
 		&& 'x' === V150MemTM::pluralCategory( 'ja', '7' ) && 'v:5' === V150MemTM::pluralCategory( 'xx', '5' )
 		&& null === V150MemTM::pluralCategory( 'ru', 'M205' ) && 'f:one' === V150MemTM::pluralCategory( 'en', '1.5' ) && 'f:other' === V150MemTM::pluralCategory( 'en', '2.5' )
-		&& 'other' === V150MemTM::pluralCategory( 'pt-br', '7' ) && 'one' === V150MemTM::pluralCategory( 'pt-br', '0' ),
+		&& 'other' === V150MemTM::pluralCategory( 'pt-br', '7' ) && 'other' === V150MemTM::pluralCategory( 'pt', '0' ) && 'one' === V150MemTM::pluralCategory( 'pt-pt', '1' ),
 	'v150-memory C2: conservative CLDR-style plural categories (ru/pl/ar/fr/en/ja, unknown=exact value, codes=null)'
 );
 evot_assert(
@@ -593,22 +594,31 @@ $v150memB3 = V150MemTM::backfill( 2 );
 $v150memB4 = V150MemTM::backfill( 2 );
 evot_assert(
 	2 === $v150memB2['indexed'] && 1 === $v150memB3['scanned'] && 0 === $v150memB3['indexed'] && true === $v150memB3['done']
-		&& -1 === (int) get_option( V150MemTM::BACKFILL_OPT ) && 0 === $v150memB4['scanned'] && true === $v150memB4['done'] && 3 === count( $v150memDb->tm ),
-	'v150-memory C3: backfill() resumes, skips token-free and [hash:] sources, marks completion (-1) and then no-ops'
+		&& 5 === (int) get_option( V150MemTM::BACKFILL_OPT ) && 0 === $v150memB4['scanned'] && true === $v150memB4['done'] && 3 === count( $v150memDb->tm ),
+	'v150-memory C3: backfill() resumes, skips token-free and [hash:] sources, reports done and then no-ops'
 );
+// A row inserted later by a writer that bypasses saveSegments() (e.g. MigratorTrp) is still picked up.
+$v150memDb->addSegment( 'fr', 'Banc B40 en frêne', 'Banc B40 en frêne', 2 );
+$v150memB5 = V150MemTM::backfill( 2 );
+evot_assert(
+	1 === $v150memB5['scanned'] && 1 === $v150memB5['indexed'] && true === $v150memB5['done'] && 6 === (int) get_option( V150MemTM::BACKFILL_OPT ) && 4 === count( $v150memDb->tm ),
+	'v150-memory C3: back-fill cursor never terminates, so rows inserted after a full pass are indexed by the next probe'
+);
+update_option( V150MemTM::BACKFILL_OPT, -1 );
+evot_assert( 0 === V150MemTM::backfill( 2 )['scanned'], 'v150-memory C3: negative cursor disables back-fill (explicit opt-out)' );
 // autofill() runs one opportunistic back-fill chunk per request while incomplete.
 $v150memDb->addSegment( 'fr', 'Chaise C30 en noyer', 'Chaise C30 en noyer', 2 );
 V150MemTM::resetBackfill();
 $v150memFr = V150MemTM::autofill( 'fr', array( $v150memItem( 'Chaise C31 en noyer' ) ) );
 evot_assert(
-	'Chaise C31 en noyer' === ( $v150memFr['filled'][ $v150memHash( 'Chaise C31 en noyer' ) ] ?? null ) && -1 === (int) get_option( V150MemTM::BACKFILL_OPT ),
+	'Chaise C31 en noyer' === ( $v150memFr['filled'][ $v150memHash( 'Chaise C31 en noyer' ) ] ?? null ) && 7 === (int) get_option( V150MemTM::BACKFILL_OPT ),
 	'v150-memory C3: autofill() back-fills the index opportunistically and then finds the donor'
 );
 $v150memDb->log = array();
 V150MemTM::autofill( 'fr', array( $v150memItem( 'Chaise C32 en noyer' ) ) );
 evot_assert(
 	0 === count( array_filter( $v150memDb->log, static function ( $s ) { return false !== strpos( $s, 'WHERE id > %d' ); } ) ),
-	'v150-memory C3: completed back-fill adds zero queries to later autofill() calls'
+	'v150-memory C3: a back-fill probe runs at most once per request (zero extra queries on later autofill() calls)'
 );
 evot_assert( 0 === V150MemBundleStore::indexSkeletons( 'fr', array( 'bad' => sha1( 'x' ) ) ) && 0 === V150MemBundleStore::indexSkeletons( '', array( sha1( 'a' ) => sha1( 'b' ) ) ), 'v150-memory C3: indexSkeletons() rejects invalid hashes / language' );
 
