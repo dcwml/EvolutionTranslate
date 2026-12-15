@@ -1323,7 +1323,8 @@ final class DomExtractor {
 		if ( $post_id > 0 ) {
 			$expected = Router::urlForLang( (string) get_permalink( $post_id ), Router::sourceLang() );
 		} elseif ( $isLoop ) {
-			$expected = home_url( '/' );
+			$loopPath = (string) parse_url( $url, PHP_URL_PATH );
+			$expected = home_url( '' !== $loopPath ? $loopPath : '/' );
 		} else {
 			$expected = (string) preg_replace( '/[?#].*$/', '', $url );
 		}
