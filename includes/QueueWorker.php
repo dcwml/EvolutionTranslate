@@ -272,27 +272,13 @@ final class QueueWorker {
 	}
 
 	/**
-	 * Detect new or genuinely modified posts and enqueue target languages cleanly.
+	 * Compute full + local-only SHA-1 content fingerprints for a post (shared by `publish` & `future` flows).
 	 *
-	 * @param int      $post_id Post ID.
-	 * @param \WP_Post $post    Post object.
-	 * @param bool     $update  Whether this is an update.
+	 * @param int    $post_id Post ID.
+	 * @param object $post    WP_Post object.
+	 * @return array{full:string,local:string}
 	 */
-	public static function onSavePost( int $post_id, $post, bool $update ): void {
-		if ( wp_is_post_revision( $post_id ) || wp_is_post_autosave( $post_id ) ) {
-			return;
-		}
-		if ( ! is_object( $post ) || 'publish' !== $post->post_status ) {
-			return;
-		}
-		if ( ! Options::get( 'auto_translate_posts', 1 ) ) {
-			return;
-		}
-		$allowedTypes = (array) Options::get( 'auto_translate_types', array( 'post' ) );
-		if ( ! in_array( $post->post_type, $allowedTypes, true ) ) {
-			return;
-		}
-
+	private static function computePostFingerprints( int $post_id, $post ): array {
 		$metaKeys = array(
 			'rank_math_title',
 			'rank_math_description',
@@ -308,7 +294,7 @@ final class QueueWorker {
 				$metaKeys = $filteredKeys;
 			}
 		}
-		$fpParts = array(
+		$fpParts         = array(
 			(string) ( $post->post_title ?? '' ),
 			(string) ( $post->post_excerpt ?? '' ),
 			(string) ( $post->post_content ?? '' ),
@@ -342,6 +328,117 @@ final class QueueWorker {
 				)
 			)
 		);
+		return array(
+			'full'  => $fingerprint,
+			'local' => $localFp,
+		);
+	}
+
+	/**
+	 * C5: Enqueue a scheduled (`post_status === 'future'`) post with lowest-priority `scheduled_prefetch` reason.
+	 * Drafts are NEVER pre-translated; coverage.php and `_evot_content_hash` are left untouched until publish.
+	 *
+	 * @param int    $post_id Post ID.
+	 * @param object $post    WP_Post object.
+	 */
+	private static function maybeEnqueueScheduled( int $post_id, $post ): void {
+		if ( $post_id <= 0 || ! is_object( $post ) || 'future' !== (string) ( $post->post_status ?? '' ) ) {
+			return;
+		}
+		if ( wp_is_post_revision( $post_id ) || wp_is_post_autosave( $post_id ) ) {
+			return;
+		}
+		if ( ! Options::get( 'auto_translate_posts', 1 ) || ! Options::get( 'prefetch_scheduled', 1 ) ) {
+			return;
+		}
+		$allowedTypes = (array) Options::get( 'auto_translate_types', array( 'post' ) );
+		if ( ! in_array( (string) ( $post->post_type ?? '' ), $allowedTypes, true ) ) {
+			return;
+		}
+		$targets = Options::targetLangs();
+		if ( empty( $targets ) ) {
+			return;
+		}
+
+		$fps          = self::computePostFingerprints( $post_id, $post );
+		$fingerprint  = $fps['full'];
+		$prevPrefetch = (string) get_post_meta( $post_id, '_evot_prefetch_hash', true );
+		if ( '' !== $prevPrefetch && hash_equals( $prevPrefetch, $fingerprint ) ) {
+			return;
+		}
+
+		$localHtml = DomExtractor::buildLocalPostHtml( $post );
+		if ( '' === trim( $localHtml ) ) {
+			return;
+		}
+
+		if ( function_exists( 'update_post_meta' ) ) {
+			update_post_meta( $post_id, '_evot_prefetch_hash', $fingerprint );
+		}
+
+		$bundle = DomExtractor::extractBundle(
+			$post_id,
+			'',
+			$targets,
+			$localHtml,
+			false,
+			array(
+				'fetch_source'    => 'local_scheduled',
+				'fetch_http_code' => 200,
+				'fetch_ok'        => true,
+				'update_baseline' => false,
+			)
+		);
+		$dirtyLangs = array();
+		$cleanLangs = array();
+		foreach ( (array) ( $bundle['lang_status'] ?? array() ) as $lc => $st ) {
+			if ( (int) ( $st['dirty_count'] ?? 0 ) > 0 ) {
+				$dirtyLangs[] = (string) $lc;
+			} elseif ( (int) ( $st['total'] ?? 0 ) > 0 ) {
+				$cleanLangs[] = (string) $lc;
+			}
+		}
+		foreach ( $cleanLangs as $cl ) {
+			self::markPostLangDone( $post_id, $cl );
+		}
+		if ( ! empty( $dirtyLangs ) ) {
+			self::enqueuePost( $post_id, $dirtyLangs, 'scheduled_prefetch', $fingerprint );
+			self::scheduleCron();
+		}
+	}
+
+	/**
+	 * Detect new or genuinely modified posts and enqueue target languages cleanly.
+	 *
+	 * @param int      $post_id Post ID.
+	 * @param \WP_Post $post    Post object.
+	 * @param bool     $update  Whether this is an update.
+	 */
+	public static function onSavePost( int $post_id, $post, bool $update ): void {
+		if ( wp_is_post_revision( $post_id ) || wp_is_post_autosave( $post_id ) ) {
+			return;
+		}
+		if ( ! is_object( $post ) ) {
+			return;
+		}
+		if ( 'future' === $post->post_status ) {
+			self::maybeEnqueueScheduled( $post_id, $post );
+			return;
+		}
+		if ( 'publish' !== $post->post_status ) {
+			return;
+		}
+		if ( ! Options::get( 'auto_translate_posts', 1 ) ) {
+			return;
+		}
+		$allowedTypes = (array) Options::get( 'auto_translate_types', array( 'post' ) );
+		if ( ! in_array( $post->post_type, $allowedTypes, true ) ) {
+			return;
+		}
+
+		$fps           = self::computePostFingerprints( $post_id, $post );
+		$fingerprint   = $fps['full'];
+		$localFp       = $fps['local'];
 		$prevHash      = (string) get_post_meta( $post_id, '_evot_content_hash', true );
 		$prevLocalHash = (string) get_post_meta( $post_id, '_evot_local_content_hash', true );
 
@@ -394,15 +491,42 @@ final class QueueWorker {
 	}
 
 	/**
-	 * Remove pending queue rows whenever a published post moves back to draft/private/trash.
+	 * Handle post lifecycle transitions:
+	 *  - `-> future`: enqueue lowest-priority `scheduled_prefetch` (C5).
+	 *  - `future -> publish`: hand off to normal publish flow (since WP's `wp_publish_post()` skips `save_post`).
+	 *  - `publish|future -> draft/private/trash/...`: purge pending queue rows so ghost alerts never fire.
 	 *
 	 * @param string $new_status New post status.
 	 * @param string $old_status Previous post status.
 	 * @param object $post       WP_Post object.
 	 */
 	public static function onTransitionPostStatus( string $new_status, string $old_status, $post ): void {
-		if ( 'publish' === $old_status && 'publish' !== $new_status && is_object( $post ) && ! empty( $post->ID ) ) {
-			self::purgePostFromQueue( (int) $post->ID );
+		if ( ! is_object( $post ) || empty( $post->ID ) ) {
+			return;
+		}
+		$pid = (int) $post->ID;
+
+		if ( 'future' === $new_status ) {
+			if ( 'publish' === $old_status ) {
+				self::purgePostFromQueue( $pid );
+			}
+			self::maybeEnqueueScheduled( $pid, $post );
+			return;
+		}
+
+		if ( 'publish' === $new_status && 'future' === $old_status ) {
+			if ( function_exists( 'update_post_meta' ) ) {
+				update_post_meta( $pid, '_evot_prefetch_hash', '' );
+			}
+			self::onSavePost( $pid, $post, true );
+			return;
+		}
+
+		if ( in_array( $old_status, array( 'publish', 'future' ), true ) && ! in_array( $new_status, array( 'publish', 'future' ), true ) ) {
+			self::purgePostFromQueue( $pid );
+			if ( 'future' === $old_status && function_exists( 'update_post_meta' ) ) {
+				update_post_meta( $pid, '_evot_prefetch_hash', '' );
+			}
 		}
 	}
 
@@ -480,7 +604,7 @@ final class QueueWorker {
 		$pTbl         = $wpdb->posts;
 		$activeLangs  = array_values( $activeLangs );
 		$placeholders = implode( ',', array_fill( 0, count( $activeLangs ), '%s' ) );
-		$sql          = "SELECT COUNT(DISTINCT q.post_id) FROM {$qTbl} q INNER JOIN {$pTbl} p ON p.ID = q.post_id WHERE q.status IN ('pending','failed') AND q.attempts < 3 AND p.post_status = 'publish' AND q.lang IN ({$placeholders})";
+		$sql          = "SELECT COUNT(DISTINCT q.post_id) FROM {$qTbl} q INNER JOIN {$pTbl} p ON p.ID = q.post_id WHERE q.status IN ('pending','failed') AND q.attempts < 3 AND (p.post_status = 'publish' OR (p.post_status = 'future' AND q.reason = 'scheduled_prefetch')) AND q.lang IN ({$placeholders})";
 		$cnt          = (int) $wpdb->get_var( $wpdb->prepare( $sql, ...$activeLangs ) );
 		self::$pendingPostCountCache = max( 0, $cnt );
 		return self::$pendingPostCountCache;
@@ -514,7 +638,7 @@ final class QueueWorker {
 		$pTbl         = $wpdb->posts;
 		$activeLangs  = array_values( $activeLangs );
 		$placeholders = implode( ',', array_fill( 0, count( $activeLangs ), '%s' ) );
-		$sql          = "SELECT q.post_id, q.lang, q.reason, q.status, q.attempts, q.updated_at, p.post_status, p.post_type, p.post_title FROM {$qTbl} q LEFT JOIN {$pTbl} p ON p.ID = q.post_id WHERE q.status IN ('pending','failed') AND q.lang IN ({$placeholders}) ORDER BY q.updated_at DESC, q.post_id ASC";
+		$sql          = "SELECT q.post_id, q.lang, q.reason, q.status, q.attempts, q.updated_at, p.post_status, p.post_type, p.post_title FROM {$qTbl} q LEFT JOIN {$pTbl} p ON p.ID = q.post_id WHERE q.status IN ('pending','failed') AND q.lang IN ({$placeholders}) ORDER BY (q.reason = 'scheduled_prefetch') ASC, q.updated_at DESC, q.post_id ASC";
 		$rows         = $wpdb->get_results( $wpdb->prepare( $sql, ...$activeLangs ), ARRAY_A );
 
 		$allPostsLangs   = array();
@@ -530,8 +654,10 @@ final class QueueWorker {
 				continue;
 			}
 
-			$postStatus = (string) ( $row['post_status'] ?? '' );
-			if ( 'publish' !== $postStatus ) {
+			$postStatus  = (string) ( $row['post_status'] ?? '' );
+			$rowReason   = (string) ( $row['reason'] ?? '' );
+			$isScheduled = ( 'future' === $postStatus && 'scheduled_prefetch' === $rowReason );
+			if ( 'publish' !== $postStatus && ! $isScheduled ) {
 				$ghostIds[ $pid ] = true;
 				continue;
 			}
@@ -551,14 +677,15 @@ final class QueueWorker {
 
 			if ( ! isset( $grouped[ $pid ] ) && count( $grouped ) < $limit ) {
 				$grouped[ $pid ] = array(
-					'post_id'    => $pid,
-					'post_type'  => (string) ( $row['post_type'] ?? 'post' ),
-					'title'      => (string) ( $row['post_title'] ?? '' ),
-					'url'        => (string) get_permalink( $pid ),
-					'reason'     => (string) ( $row['reason'] ?? 'modified' ),
-					'updated_at' => (string) ( $row['updated_at'] ?? '' ),
-					'langs'      => array(),
-					'coverages'  => array(),
+					'post_id'     => $pid,
+					'post_type'   => (string) ( $row['post_type'] ?? 'post' ),
+					'post_status' => $postStatus,
+					'title'       => (string) ( $row['post_title'] ?? '' ),
+					'url'         => (string) get_permalink( $pid ),
+					'reason'      => '' !== $rowReason ? $rowReason : 'modified',
+					'updated_at'  => (string) ( $row['updated_at'] ?? '' ),
+					'langs'       => array(),
+					'coverages'   => array(),
 				);
 			}
 
@@ -715,19 +842,41 @@ final class QueueWorker {
 	}
 
 	/**
-	 * Background cron callback (only executes LLM calls when an API key is configured;
-	 * otherwise leaves items cleanly in `pending` for Antigravity takeover!).
+	 * Ensure `Pipeline` class is loaded (supports standalone unit tests that require `QueueWorker.php` directly).
 	 */
-	public static function cronTick(): void {
-		if ( ! LlmClient::isConfigured() ) {
-			return;
+	private static function ensurePipelineLoaded(): void {
+		if ( ! class_exists( __NAMESPACE__ . '\\Pipeline' ) ) {
+			$file = __DIR__ . '/Pipeline.php';
+			if ( is_file( $file ) ) {
+				require_once $file;
+			}
 		}
-		$budget = max( 1, (int) Options::get( 'queue_batch_size', 2 ) );
-		self::processTick( $budget );
 	}
 
 	/**
-	 * Execute up to `$limit` pending queue items using `LlmClient`.
+	 * Background cron callback (v1.5.0): advances Translation Memory backfill and delegates autonomous translation
+	 * to the concurrent `Pipeline` within `tick_time_budget` (when an LLM key is configured; otherwise leaves items
+	 * cleanly in `pending` for Mode A AI takeover!).
+	 */
+	public static function cronTick(): void {
+		if ( class_exists( __NAMESPACE__ . '\\TranslationMemory' ) && method_exists( TranslationMemory::class, 'backfill' ) ) {
+			TranslationMemory::backfill( 500 );
+		}
+		if ( ! LlmClient::isConfigured() ) {
+			return;
+		}
+		self::ensurePipelineLoaded();
+		Pipeline::run(
+			array(
+				'max_pages' => Options::pipelineInt( 'pipeline_pages' ),
+				'unbounded' => false,
+			)
+		);
+	}
+
+	/**
+	 * Execute up to `$limit` pending queue items using the v1.5.0 concurrent `Pipeline` (backward-compatible signature
+	 * and return shape for REST foreground loops, retranslate calls, and existing callers).
 	 *
 	 * @param int               $limit      Max queue rows to process this tick.
 	 * @param int               $onlyPostId Optional post_id filter (targets only this post when > 0).
@@ -735,348 +884,16 @@ final class QueueWorker {
 	 * @return array<string,mixed>
 	 */
 	public static function processTick( int $limit = 2, int $onlyPostId = 0, array $onlyLangs = array() ): array {
-		global $wpdb;
-		if ( ! LlmClient::isConfigured() ) {
-			$rem = self::getPendingSummary( 1 );
-			return array(
-				'ok'               => false,
-				'processed'        => 0,
-				'remaining_posts'  => (int) ( $rem['pending_posts'] ?? 0 ),
-				'remaining_jobs'   => (int) ( $rem['pending_jobs'] ?? 0 ),
-				'exhausted_failed' => (int) ( $rem['exhausted_failed'] ?? 0 ),
-				'details'          => array(),
-				'message'          => 'LLM API Key 未配置；待译队列已就绪，可通过任意 AI 编程助手接管翻译或填写 API Key 自动运行。',
-			);
-		}
-
-		$activeLangs = array_values( Options::targetLangs() );
-		if ( ! empty( $onlyLangs ) ) {
-			$reqLangs   = array_values( array_unique( array_filter( array_map( 'sanitize_key', $onlyLangs ) ) ) );
-			$queryLangs = array_values( array_intersect( $activeLangs, $reqLangs ) );
-		} else {
-			$queryLangs = $activeLangs;
-		}
-		if ( empty( $queryLangs ) ) {
-			$rem = self::getPendingSummary( 1 );
-			return array(
-				'ok'               => true,
-				'processed'        => 0,
-				'remaining_posts'  => (int) ( $rem['pending_posts'] ?? 0 ),
-				'remaining_jobs'   => (int) ( $rem['pending_jobs'] ?? 0 ),
-				'exhausted_failed' => (int) ( $rem['exhausted_failed'] ?? 0 ),
-				'details'          => array(),
-				'message'          => '未启用目标语种，跳过队列处理。',
-			);
-		}
-
-		$hasTransients = function_exists( 'get_transient' ) && function_exists( 'set_transient' ) && function_exists( 'delete_transient' );
-		if ( $hasTransients && get_transient( 'evot_queue_lock' ) ) {
-			$rem = self::getPendingSummary( 1 );
-			return array(
-				'ok'               => false,
-				'locked'           => true,
-				'processed'        => 0,
-				'remaining_posts'  => (int) ( $rem['pending_posts'] ?? 0 ),
-				'remaining_jobs'   => (int) ( $rem['pending_jobs'] ?? 0 ),
-				'exhausted_failed' => (int) ( $rem['exhausted_failed'] ?? 0 ),
-				'details'          => array(),
-				'message'          => '队列正在后台执行中，请稍候几秒再试。',
-			);
-		}
-		if ( $hasTransients ) {
-			set_transient( 'evot_queue_lock', 1, 120 );
-		}
-
-		try {
-			$qTbl     = $wpdb->prefix . 'evot_queue';
-			$nowMysql = current_time( 'mysql' );
-			$nowTs    = strtotime( $nowMysql . ' UTC' );
-			if ( false !== $nowTs ) {
-				$staleCutoff = gmdate( 'Y-m-d H:i:s', $nowTs - 600 );
-				$exhausted   = (int) $wpdb->query(
-					$wpdb->prepare(
-						"UPDATE {$qTbl} SET status = 'failed', last_error = 'Timed out in processing (max attempts reached)', updated_at = %s WHERE status = 'processing' AND attempts >= 3 AND updated_at < %s",
-						$nowMysql,
-						$staleCutoff
-					)
-				);
-				$reclaimed   = (int) $wpdb->query(
-					$wpdb->prepare(
-						"UPDATE {$qTbl} SET status = 'pending', last_error = 'Reclaimed stale processing lock', updated_at = %s WHERE status = 'processing' AND attempts < 3 AND updated_at < %s",
-						$nowMysql,
-						$staleCutoff
-					)
-				);
-				if ( $exhausted > 0 || $reclaimed > 0 ) {
-					self::$pendingPostCountCache = null;
-				}
-			}
-
-			$placeholders = implode( ',', array_fill( 0, count( $queryLangs ), '%s' ) );
-			$effLimit     = $onlyPostId > 0 ? max( 1, min( 25, $limit ) ) : max( 1, min( 10, $limit ) );
-			if ( $onlyPostId > 0 ) {
-				$queryArgs = array_merge( $queryLangs, array( $onlyPostId, $effLimit ) );
-				$rows      = $wpdb->get_results(
-					$wpdb->prepare(
-						"SELECT * FROM {$qTbl} WHERE status IN ('pending','failed') AND attempts < 3 AND lang IN ({$placeholders}) AND post_id = %d ORDER BY (status = 'failed') ASC, updated_at ASC LIMIT %d",
-						...$queryArgs
-					),
-					ARRAY_A
-				);
-			} else {
-				$queryArgs = array_merge( $queryLangs, array( $effLimit ) );
-				$rows      = $wpdb->get_results(
-					$wpdb->prepare(
-						"SELECT * FROM {$qTbl} WHERE status IN ('pending','failed') AND attempts < 3 AND lang IN ({$placeholders}) ORDER BY (status = 'failed') ASC, updated_at ASC LIMIT %d",
-						...$queryArgs
-					),
-					ARRAY_A
-				);
-			}
-
-			if ( empty( $rows ) ) {
-				$rem = self::getPendingSummary( 1 );
-				return array(
-					'ok'               => true,
-					'processed'        => 0,
-					'remaining_posts'  => (int) ( $rem['pending_posts'] ?? 0 ),
-					'remaining_jobs'   => (int) ( $rem['pending_jobs'] ?? 0 ),
-					'exhausted_failed' => (int) ( $rem['exhausted_failed'] ?? 0 ),
-					'details'          => array(),
-					'message'          => '队列已全部处理完毕（0 待译任务）。',
-				);
-			}
-
-			$processed = 0;
-			$details   = array();
-
-			foreach ( $rows as $row ) {
-				$qid    = (int) $row['id'];
-				$postId = (int) $row['post_id'];
-				$lang   = (string) $row['lang'];
-				$reason = (string) ( $row['reason'] ?? '' );
-				$isRetr = in_array( $reason, array( 'retranslate', 'retranslate_all' ), true );
-				$forceL = ( 'retranslate_all' === $reason );
-
-				$wpdb->update(
-					$qTbl,
-					array(
-						'status'     => 'processing',
-						'attempts'   => (int) $row['attempts'] + 1,
-						'updated_at' => current_time( 'mysql' ),
-					),
-					array( 'id' => $qid ),
-					array( '%s', '%d', '%s' ),
-					array( '%d' )
-				);
-
-				$post = get_post( $postId );
-				if ( ! $post || 'publish' !== $post->post_status ) {
-					$wpdb->update(
-						$qTbl,
-						array( 'status' => 'done', 'last_error' => 'Post not published', 'updated_at' => current_time( 'mysql' ) ),
-						array( 'id' => $qid )
-					);
-					self::$pendingPostCountCache = null;
-					continue;
-				}
-
-				$bundle = DomExtractor::extractBundle( $postId, '', array( $lang ), '', true, array( 'return_html' => true ) );
-				$langSt = $bundle['lang_status'][ $lang ] ?? array();
-				$total  = (int) ( $langSt['total'] ?? 0 );
-				$dirtyH = $langSt['dirty_hashes'] ?? array();
-
-				// Never mark `already_100pct` or spend paid LLM tokens on a failed fetch, `local_fallback`, or `suspicious_drop`!
-				if ( empty( $bundle['fetch_ok'] ) || $total <= 0 ) {
-					$fetchErrMsg = sprintf(
-						'Source fetch failed (%s): %s',
-						(string) ( $bundle['fetch_source'] ?? 'failed' ),
-						'' !== (string) ( $bundle['fetch_error'] ?? '' ) ? (string) $bundle['fetch_error'] : 'No extractable segments'
-					);
-					$wpdb->update(
-						$qTbl,
-						array(
-							'status'     => 'failed',
-							'last_error' => substr( $fetchErrMsg, 0, 500 ),
-							'updated_at' => current_time( 'mysql' ),
-						),
-						array( 'id' => $qid )
-					);
-					self::$pendingPostCountCache = null;
-					$details[] = array( 'post_id' => $postId, 'lang' => $lang, 'error' => $fetchErrMsg );
-					continue;
-				}
-
-				if ( empty( $dirtyH ) && ! $isRetr ) {
-					$wpdb->update(
-						$qTbl,
-						array( 'status' => 'done', 'last_error' => null, 'updated_at' => current_time( 'mysql' ) ),
-						array( 'id' => $qid )
-					);
-					self::$pendingPostCountCache = null;
-					++$processed;
-					$details[] = array( 'post_id' => $postId, 'lang' => $lang, 'saved' => 0, 'note' => 'already_100pct' );
-					continue;
-				}
-
-				$dirtyItems = array();
-				if ( $isRetr ) {
-					$allHashes  = array_column( $bundle['segments'], 'seg_hash' );
-					$segDetails = $forceL ? array() : BundleStore::getSegmentsDetail( $lang, $allHashes );
-					foreach ( $bundle['segments'] as $seg ) {
-						$h = $seg['seg_hash'];
-						if ( ! $forceL && isset( $segDetails[ $h ] ) && (int) $segDetails[ $h ]['status'] >= 2 ) {
-							continue;
-						}
-						$dirtyItems[] = $seg;
-					}
-					if ( empty( $dirtyItems ) ) {
-						$wpdb->update(
-							$qTbl,
-							array( 'status' => 'done', 'last_error' => null, 'updated_at' => current_time( 'mysql' ) ),
-							array( 'id' => $qid )
-						);
-						self::$pendingPostCountCache = null;
-						++$processed;
-						$details[] = array( 'post_id' => $postId, 'lang' => $lang, 'saved' => 0, 'note' => 'all_locked_protected' );
-						continue;
-					}
-				} else {
-					$dirtySet = array_flip( $dirtyH );
-					foreach ( $bundle['segments'] as $seg ) {
-						if ( isset( $dirtySet[ $seg['seg_hash'] ] ) ) {
-							$dirtyItems[] = $seg;
-						}
-					}
-				}
-
-				$summary    = $post->post_title . ' (' . $bundle['source_url'] . ')';
-				$savedTotal = 0;
-				$onChunk    = static function ( array $chunkTranslations, array $chunkItems ) use ( $lang, $postId, $forceL, &$savedTotal ): void {
-					$chunkToSave = array();
-					foreach ( $chunkItems as $seg ) {
-						$h = $seg['seg_hash'];
-						if ( isset( $chunkTranslations[ $h ] ) ) {
-							$chunkToSave[] = array(
-								'seg_hash'   => $h,
-								'ctx'        => $seg['ctx'],
-								'source'     => $seg['source'],
-								'translated' => $chunkTranslations[ $h ],
-							);
-						}
-					}
-					if ( ! empty( $chunkToSave ) ) {
-						$cSave       = BundleStore::saveSegments( $lang, $chunkToSave, $postId, 1, $forceL, false );
-						$savedTotal += (int) ( $cSave['saved'] ?? 0 );
-					}
-				};
-				$res = LlmClient::translateBundle( $lang, $dirtyItems, $summary, array(), $onChunk );
-
-				if ( $savedTotal > 0 ) {
-					BundleStore::compileSnapshot( $lang, 0 );
-				}
-
-				if ( ! $res['ok'] ) {
-					if ( $savedTotal > 0 ) {
-						$partialOpts = array(
-							'fetch_source'    => (string) ( $bundle['fetch_source'] ?? 'loopback' ),
-							'fetch_http_code' => (int) ( $bundle['fetch_http_code'] ?? 200 ),
-							'fetch_ok'        => true,
-						);
-						DomExtractor::extractBundle( $postId, '', array( $lang ), (string) ( $bundle['raw_html'] ?? '' ), true, $partialOpts );
-						CacheBridge::purgePost( $postId, array( $lang ) );
-					}
-					$wpdb->update(
-						$qTbl,
-						array(
-							'status'     => 'failed',
-							'last_error' => substr( $res['error'], 0, 500 ),
-							'updated_at' => current_time( 'mysql' ),
-						),
-						array( 'id' => $qid )
-					);
-					self::$pendingPostCountCache = null;
-					$details[] = array( 'post_id' => $postId, 'lang' => $lang, 'saved' => $savedTotal, 'error' => $res['error'] );
-					continue;
-				}
-
-				// O2: Reuse already-fetched HTML for post-translation recheck (0 redundant HTTP requests).
-				$recheckOpts = array(
-					'fetch_source'    => (string) ( $bundle['fetch_source'] ?? 'loopback' ),
-					'fetch_http_code' => (int) ( $bundle['fetch_http_code'] ?? 200 ),
-					'fetch_ok'        => true,
-				);
-				$recheck   = DomExtractor::extractBundle( $postId, '', array( $lang ), (string) ( $bundle['raw_html'] ?? '' ), true, $recheckOpts );
-				$recheckSt = $recheck['lang_status'][ $lang ] ?? array();
-				CacheBridge::purgePost( $postId, array( $lang ) );
-
-				$recheckTotal  = (int) ( $recheckSt['total'] ?? 0 );
-				$recheckDirty  = (int) ( $recheckSt['dirty_count'] ?? 0 );
-				$recheckFetch  = ! empty( $recheck['fetch_ok'] ) && $recheckTotal > 0;
-				$recheckPct    = isset( $recheckSt['coverage_pct'] ) ? (float) $recheckSt['coverage_pct'] : 0.0;
-				$isComplete    = $recheckFetch && 0 === $recheckDirty;
-				$dirtyTotal    = count( $dirtyItems );
-				$savedCount    = $savedTotal;
-				$rejectedCount = (int) ( $res['rejected'] ?? 0 );
-				$minRewrite    = (int) ceil( $dirtyTotal * 0.95 );
-				$retranslateOk = ! $isRetr || ( 0 === $rejectedCount && $savedCount >= $minRewrite );
-
-				if ( $isComplete && $retranslateOk ) {
-					$wpdb->update(
-						$qTbl,
-						array( 'status' => 'done', 'last_error' => null, 'updated_at' => current_time( 'mysql' ) ),
-						array( 'id' => $qid )
-					);
-					self::$pendingPostCountCache = null;
-					++$processed;
-					$details[] = array(
-						'post_id'      => $postId,
-						'lang'         => $lang,
-						'saved'        => $savedTotal,
-						'repaired'     => (int) ( $res['repaired'] ?? 0 ),
-						'coverage_pct' => $recheckPct,
-					);
-				} else {
-					$errMsg = ! $recheckFetch
-						? sprintf( 'Recheck fetch failed (%s): %s', (string) ( $recheck['fetch_source'] ?? 'failed' ), (string) ( $recheck['fetch_error'] ?: 'empty HTML' ) )
-						: ( ( $isRetr && ! $retranslateOk )
-							? sprintf( 'Incomplete retranslation: saved %d/%d segments (%d rejected by integrity check)', $savedCount, $dirtyTotal, $rejectedCount )
-							: sprintf( 'Incomplete LLM translation: %d dirty segments remain (%.1f%%)', $recheckDirty, $recheckPct ) );
-					$wpdb->update(
-						$qTbl,
-						array( 'status' => 'failed', 'last_error' => $errMsg, 'updated_at' => current_time( 'mysql' ) ),
-						array( 'id' => $qid )
-					);
-					self::$pendingPostCountCache = null;
-					$details[] = array( 'post_id' => $postId, 'lang' => $lang, 'saved' => $savedTotal, 'error' => $errMsg );
-				}
-			}
-
-			$remSummary   = self::getPendingSummary( 1 );
-			$remPosts     = (int) ( $remSummary['pending_posts'] ?? 0 );
-			$remJobs      = (int) ( $remSummary['pending_jobs'] ?? 0 );
-			$remExhausted = (int) ( $remSummary['exhausted_failed'] ?? 0 );
-			if ( 0 === $remPosts && class_exists( __NAMESPACE__ . '\\Notifier' ) ) {
-				Notifier::onQueueDrained();
-			}
-			if ( 0 === $remPosts && class_exists( __NAMESPACE__ . '\\UpgradeAuditor' ) ) {
-				UpgradeAuditor::markAutoRepairedIfClean();
-			}
-
-			return array(
-				'ok'               => true,
-				'processed'        => $processed,
-				'remaining_posts'  => $remPosts,
-				'remaining_jobs'   => $remJobs,
-				'exhausted_failed' => $remExhausted,
-				'details'          => $details,
-				'message'          => sprintf( '本轮推进完成 %d 项，剩余待译 %d 项（%d 篇）。', $processed, $remJobs, $remPosts ),
-			);
-		} finally {
-			if ( $hasTransients ) {
-				delete_transient( 'evot_queue_lock' );
-			}
-		}
+		self::ensurePipelineLoaded();
+		$effLimit = $onlyPostId > 0 ? max( 1, min( 25, $limit ) ) : max( 1, min( 10, $limit ) );
+		return Pipeline::run(
+			array(
+				'max_rows'     => $effLimit,
+				'only_post_id' => $onlyPostId,
+				'only_langs'   => $onlyLangs,
+				'unbounded'    => false,
+			)
+		);
 	}
 
 	/**
