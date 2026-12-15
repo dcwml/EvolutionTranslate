@@ -29,6 +29,7 @@ if ( $evot_wipe ) {
 	$wpdb->query( "DROP TABLE IF EXISTS {$wpdb->prefix}evot_segments" ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
 	$wpdb->query( "DROP TABLE IF EXISTS {$wpdb->prefix}evot_queue" ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
 	$wpdb->query( "DROP TABLE IF EXISTS {$wpdb->prefix}evot_media_map" ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+	$wpdb->query( "DROP TABLE IF EXISTS {$wpdb->prefix}evot_tm" ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
 
 	delete_option( 'evolution_translate_settings' );
 	delete_option( 'evolution_translate_snapshot' );
@@ -36,6 +37,9 @@ if ( $evot_wipe ) {
 	delete_option( 'evot_notify_state' );
 	delete_option( 'evot_theme_fingerprint' );
 	delete_option( 'evot_upgrade_audit_state' );
+	delete_option( 'evot_tm_backfill_cursor' );
+	delete_option( 'evot_work_leases' );
+	$wpdb->query( "DELETE FROM {$wpdb->options} WHERE option_name LIKE 'evot\_work\_lease\_%'" ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
 	$wpdb->query( "DELETE FROM {$wpdb->postmeta} WHERE meta_key LIKE '_evot_%'" ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
 
 	$evot_cache = WP_CONTENT_DIR . '/cache/evolution-translate';

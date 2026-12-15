@@ -4,7 +4,7 @@ Tags: translation, multilingual, seo, hreflang, ai-localization
 Requires at least: 5.8
 Tested up to: 6.8
 Requires PHP: 7.4
-Stable tag: 1.4.5
+Stable tag: 1.5.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -15,6 +15,12 @@ AI-native whole-page semantic localization engine with O(1) compiled PHP snapsho
 EvolutionTranslate replaces bloated legacy translation plugins with an O(1) zero-SQL compiled snapshot architecture, whole-sentence inline-tag reordering, a 95% Readiness Indexation Gate, Contact Form 7 inquiry language attribution, and native EvolutionCache synergy.
 
 == Changelog ==
+
+= 1.5.0 =
+* Added compact Mode A `/work` + `/work/submit` REST protocol (and `format=compact` on `/batches` and `/push`): site-wide dirty-only deduplication across queued pages and languages, short 8-char IDs without source echoing, single deterministic multi-language rule block, 10-minute exclusive package leases for parallel AI sub-agents, server-side 5D integrity validation, and index-based coverage recomputation without HTTP refetches.
+* Added concurrent multi-language Mode B pipeline (`Pipeline`, `LlmClient`, `QueueWorker`, `Options`, `Cli`): single-request multi-language chunks by character budget (~6,000 chars / 40 segments), static prefix-cache-friendly system prompts, concurrent page fetching + LLM waves via `WpOrg\Requests\Requests::request_multiple` with adaptive 429/5xx concurrency halving, cross-page segment deduplication, once-per-language snapshot compilation, `tick_time_budget` partial persistence, and `wp evot translate [--pages=N] [--concurrency=N]`.
+* Added `TranslationMemory` (`{prefix}evot_tm` skeleton index + resumable backfill) and chunk-filtered `Glossary::buildPromptRules()` / `buildMultiLangPromptRules()`: zero-risk verbatim & skeleton number/SKU autofill (every fill verified by `Glossary::validateIntegrity`, preserving donor lock status) plus same-post fuzzy minimal-edit hints.
+* Added scheduled-post pre-translation (`scheduled_prefetch` for `post_status = 'future'` only; drafts are never pre-translated; local HTML without writing premature `coverage.php`, seamless handoff on publish) and expanded the portable regression suite to 703 assertions.
 
 = 1.4.5 =
 * Added native Yoast SEO XML Sitemap integration (PR #1 by @dcwml): injects 95%-gate-verified multilingual URLs via `wpseo_sitemap_entry` / `wpseo_sitemap_url`, suppresses standalone `/?evot_sitemap=1` `robots.txt` fallback when Yoast is active, and syncs `WPSEO_Sitemaps_Cache` fail-open across both `CacheBridge::purgePost()` (cache_synergy-independent) and `CacheBridge::flushAll()`.

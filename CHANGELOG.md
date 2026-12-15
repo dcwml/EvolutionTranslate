@@ -2,6 +2,26 @@
 
 All notable changes to **EvolutionTranslate** are documented in this file.
 
+## [1.5.0] - 2026-12-15
+
+### Added & Improved (Token Diet, Multi-Language Concurrency, Translation Memory & Scheduled Pre-Translation)
+- **Compact Mode A `/work` & `/work/submit` Protocol (`WorkPackages`, `Rest`, `DomExtractor`, `Admin`)**:
+  - Added `GET|POST /wp-json/evolutiontranslate/v1/work` and `POST /wp-json/evolutiontranslate/v1/work/submit` (all behind the 5-layer REST auth guard) plus `format=compact` on `GET /batches` and `POST /push` (100% backward compatible with legacy `/batches` & `/push`).
+  - Site-wide deduplication of dirty segments across queued pages (including shared headers/footers) and target languages, compact 8-char collision-safe short IDs, zero source/hash echoing on submit, 128-bit package IDs with 10-minute exclusive leases for parallel AI sub-agents, per-item 5D `Glossary::validateIntegrity()` validation (never persisting broken `<b1>`/`<a1>` tags), and instant coverage recomputation from `_evot_seg_index` (tagged with `_evot_seg_index_source` to block partial-index coverage writes) with once-per-language snapshot compilation and per-page cache purge.
+  - Updated WP Admin Tab 5 one-click AI takeover & incremental patrol prompts to prefer `/queue/pending -> /work -> /work/submit` with optional parallel sub-agents and legacy `/batches` fallback.
+- **Mode B Concurrent Multi-Language Pipeline (`Pipeline`, `LlmClient`, `QueueWorker`, `Options`, `Cli`)**:
+  - Split `LlmClient` request building and response parsing (`buildRequest` / `parseResponse`) to dispatch concurrent HTTP & LLM waves via `WpOrg\Requests\Requests::request_multiple` (preserving SSRF host checks and `follow_redirects=false` on LLM requests) with adaptive concurrency halving and deadline-aware backoff on HTTP 429/5xx.
+  - Replaced fixed 25-segment single-language serial calls with character-budget (~6,000 chars / max 40 segments) multi-language requests (`{"1":{"es":"..","fr":".."}}`), static prefix-cache-friendly system prompts (page context moved to user messages), per-language targeted integrity repair, cross-page segment deduplication, per-post segment attribution, once-per-language snapshot compilation, and `tick_time_budget` partial persistence so timeouts never waste paid tokens.
+  - Added configurable Tab 5 & `Options` pipeline controls (`pipeline_pages`, `fetch_concurrency`, `llm_concurrency`, `multi_lang_requests`, `prefetch_scheduled`, `tick_time_budget`) and WP-CLI `wp evot translate [--pages=N] [--concurrency=N] [--lang=codes]`.
+- **Context-Filtered Prompt Rules & Zero-Risk Translation Memory (`Glossary`, `TranslationMemory`, `BundleStore`)**:
+  - Added `$relevantText` filtering to `Glossary::buildPromptRules()` (byte-identical when empty) and deterministic `Glossary::buildMultiLangPromptRules()` emitting shared rules once followed by compact `[lang]` blocks with only relevant protected terms and glossary pairs.
+  - Added `TranslationMemory` (`autofill` / `autofillMulti` / resumable `backfill`) backed by indexed `{prefix}evot_tm` skeleton table: zero-risk autofill for non-translatable tokens and number/SKU skeleton reuse (with CLDR plural safety, donor status preservation, and mandatory `Glossary::validateIntegrity()` check) plus same-post fuzzy `hints` for minimal-edit LLM prompting.
+- **Scheduled-Post Pre-Translation (`QueueWorker`, `Pipeline`, `WorkPackages`)**:
+  - Scheduled posts (`post_status = 'future'`) in `auto_translate_types` enqueue with lowest-priority `scheduled_prefetch` reason, appear in `QueueWorker::getPendingSummary()` without ghost pruning, translate from locally rendered HTML with `write_coverage = false`, and hand off cleanly on publish. Drafts are never pre-translated.
+- **Uninstall & Regression Suite (`uninstall.php`, `tests/`)**:
+  - Added cleanup for `{prefix}evot_tm`, `evot_tm_backfill_cursor`, `evot_work_leases`, `evot_work_lease_*` options, and `_evot_*` post meta (`_evot_seg_index*`, `_evot_prefetch_hash`) on explicit `wipe_on_uninstall`.
+  - Expanded zero-dependency portable regression suite from 530 to **703 passing assertions** (`tests/v150-memory.php`, `tests/v150-api.php`, `tests/v150-engine.php`).
+
 ## [1.4.5] - 2026-12-15
 
 ### Added & Hardened (Yoast SEO Sitemap Integration & Production Hardening — PR #1 by `@dcwml`)

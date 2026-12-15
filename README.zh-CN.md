@@ -10,7 +10,7 @@
 [![WordPress](https://img.shields.io/badge/WordPress-5.8%2B-0f172a?style=flat-square)](https://wordpress.org/)
 [![PHP](https://img.shields.io/badge/PHP-7.4%2B-4f46e5?style=flat-square)](https://www.php.net/)
 [![Security](https://img.shields.io/badge/红队加固-5层REST防爆破%20%2B%20零XSS%20%2B%20SSRF锁-16a34a?style=flat-square)](./SECURITY.md)
-[![Tests](https://img.shields.io/badge/回归门禁-530%20项断言全通-09090b?style=flat-square)](#验证与开发)
+[![Tests](https://img.shields.io/badge/回归门禁-703%20项断言全通-09090b?style=flat-square)](#验证与开发)
 [![License](https://img.shields.io/badge/许可证-GPLv2%2B-64748b?style=flat-square)](./LICENSE)
 
 [核心优势对比](#为什么我们比市面上的多语言插件更好) ·
@@ -25,6 +25,23 @@
 ---
 
 **核心一句话**：把传统多语言插件的“碎词机翻 + 大表慢查询 + 拖垮 Google 收录”彻底重写——**前台 `0` 次 SQL 查询、整句级母语语序重排、未满 `95%` 自动防收录保护、静态页一次精翻永久锁死、日更博客全自动翻译，并通过开放 REST API 原生支持任意 AI 编程工具（Cursor / Claude Code / Codex / Windsurf / ZCode / Antigravity 等）一键零 API 费远程接管与每日定时增量巡检。**
+
+---
+
+## v1.5.0 更新说明（双模式 Token 瘦身 + 多语并发流水线 + 翻译记忆自动填充 + 定时发布预翻译）
+
+1. **Mode A 紧凑 `/work` 协议：大幅削减 AI 接管 Token 消耗，支持多子代理并行**：
+   - **解决痛点**：旧版 `/batches` 全量返回已译段落、40 位 SHA-1 哈希、重复页头页脚，且 `POST /push` 要求 AI 原样回显原文与哈希，白白烧掉大量上下文 Token；
+   - **改动内容**：新增 `GET|POST /work` 与 `POST /work/submit`（同时为 `/batches` 与 `/push` 新增 `format=compact`，100% 兼容旧协议）：跨页跨语种去重且只发脏段落、8 位防碰撞短 ID 无需回显原文、全局规则按词块过滤且只发一次、10 分钟排他租约支持多子代理并行不撞车；推回后在服务端做 5 维完整性校验并直接用 `_evot_seg_index` 零回源重算覆盖率、每语种仅重编一次快照并精准清缓。
+2. **Mode B 多语并发流水线：翻译速度翻倍，超时不白烧 API 费**：
+   - **解决痛点**：旧版自动队列按单语种串行、固定 25 段切块、每语种重复抓取页面与重复发送完整术语表，大站翻译耗时久、Token 浪费严重；
+   - **改动内容**：引入并发流水线 `Pipeline` + `WpOrg\Requests\Requests::request_multiple` 并发抓页与并发调 LLM（遇到 HTTP 429/5xx 自动并发减半退避重试）、按字符预算（约 6,000 字符 / 40 段）把多目标语种合并为单次请求、静态 System Prompt 前置以命中厂商 Prompt Prefix Caching、跨页去重并按 `tick_time_budget` 增量落盘，同时在 Tab 5 开放并发与预算开关并新增 `wp evot translate [--pages=N] [--concurrency=N]` 无超时上限 CLI 命令。
+3. **翻译记忆（TranslationMemory）零风险自动填充 + 上下文过滤提示词**：
+   - **解决痛点**：型号/数字/年份微调的相似句与纯代码词条每次都要重新花钱翻译，长术语表整份塞进每个请求造成上下文冗余；
+   - **改动内容**：新增 `{prefix}evot_tm` 骨架索引与断点续扫回填，自动零风险复用纯不可译词条与数字/SKU 骨架句（强制复数规则安全校验与 `Glossary::validateIntegrity` 5 维放行，绝不覆盖人工锁），同页高相似句附带精简参考提示供 LLM 最小化编辑；`Glossary::buildPromptRules()` / `buildMultiLangPromptRules()` 仅注入当前文本实际命中的禁译词与术语对。
+4. **定时发布文章（Scheduled Posts）自动预翻译**：
+   - **解决痛点**：排期定时发布的文章上线后还要等定时队列慢吞吞补翻，错过首发多语曝光；
+   - **改动内容**：仅对处于「定时发布（`post_status = 'future'`）」状态的文章以最低优先级入队 `scheduled_prefetch`（草稿绝不预翻、不浪费 Token），使用本地渲染 HTML 预先生成译文且绝不提前写入 `coverage.php`，正式发布瞬间无缝切入正常索引门禁；回归测试套件同步扩充至 **703 项断言**。
 
 ---
 
@@ -273,7 +290,7 @@ wp evolutiontranslate rotate_key             # 一键轮换 REST API 接管密�
 
 ## 验证与开发
 
-本插件自带零外部依赖的回归测试套件（`v1.4.5` 共 **530 项断言**）：
+本插件自带零外部依赖的回归测试套件（`v1.5.0` 共 **703 项断言**）：
 
 ```bash
 php -l evolution-translate.php
