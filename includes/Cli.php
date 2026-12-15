@@ -98,6 +98,88 @@ final class Cli extends \WP_CLI_Command {
 	}
 
 	/**
+	 * Run the v1.5.0 concurrent Mode B translation pipeline (unbounded time budget under WP-CLI).
+	 *
+	 * ## OPTIONS
+	 *
+	 * [--pages=<number>]
+	 * : Maximum distinct pages to translate (omit or 0 to drain the entire queue).
+	 *
+	 * [--concurrency=<number>]
+	 * : Override parallel LLM request concurrency (1..16).
+	 *
+	 * [--lang=<codes>]
+	 * : Optional comma-separated target language subset (e.g. `es,fr`).
+	 *
+	 * ## EXAMPLES
+	 *
+	 *     wp evot translate
+	 *     wp evot translate --pages=20 --concurrency=8
+	 *     wp evot translate --pages=5 --lang=es,fr
+	 */
+	public function translate( array $args, array $assoc_args ): void {
+		$t0   = microtime( true );
+		$opts = array(
+			'unbounded' => true,
+		);
+		if ( isset( $assoc_args['pages'] ) ) {
+			$pages = max( 0, (int) $assoc_args['pages'] );
+			if ( $pages > 0 ) {
+				$opts['total_pages_cap'] = $pages;
+			}
+		}
+		if ( isset( $assoc_args['concurrency'] ) ) {
+			$opts['llm_concurrency'] = max( 1, min( 16, (int) $assoc_args['concurrency'] ) );
+		}
+		if ( isset( $assoc_args['lang'] ) && '' !== trim( (string) $assoc_args['lang'] ) ) {
+			$opts['only_langs'] = array_values( array_filter( array_map( 'sanitize_key', explode( ',', (string) $assoc_args['lang'] ) ) ) );
+		}
+
+		$batchNum         = 0;
+		$opts['on_batch'] = static function ( array $b ) use ( &$batchNum ): void {
+			++$batchNum;
+			$bs = (array) ( $b['stats'] ?? array() );
+			\WP_CLI::log(
+				sprintf(
+					'Batch #%d: processed=%d | llm_requests=%d | tm_filled=%d | deduped=%d | compiled=%d',
+					$batchNum,
+					(int) ( $b['processed'] ?? 0 ),
+					(int) ( $bs['llm_requests'] ?? 0 ),
+					(int) ( $bs['tm_filled'] ?? 0 ),
+					(int) ( $bs['deduped_segments'] ?? 0 ),
+					(int) ( $bs['snapshots_compiled'] ?? 0 )
+				)
+			);
+		};
+
+		$res     = Pipeline::run( $opts );
+		$elapsed = round( microtime( true ) - $t0, 2 );
+		$st      = (array) ( $res['stats'] ?? array() );
+		$usage   = (array) ( $st['usage'] ?? array() );
+
+		if ( empty( $res['ok'] ) ) {
+			\WP_CLI::warning( (string) ( $res['message'] ?? 'Pipeline did not complete.' ) );
+			return;
+		}
+		\WP_CLI::log(
+			sprintf(
+				'Elapsed: %.2fs | Pages: %d | LLM requests: %d (throttled %d) | TM autofilled: %d | Deduped: %d | Snapshots compiled: %d | Tokens: in=%d out=%d cached=%d',
+				$elapsed,
+				(int) ( $st['pages_claimed'] ?? 0 ),
+				(int) ( $st['llm_requests'] ?? 0 ),
+				(int) ( $st['throttled'] ?? 0 ),
+				(int) ( $st['tm_filled'] ?? 0 ),
+				(int) ( $st['deduped_segments'] ?? 0 ),
+				(int) ( $st['snapshots_compiled'] ?? 0 ),
+				(int) ( $usage['prompt_tokens'] ?? 0 ),
+				(int) ( $usage['completion_tokens'] ?? 0 ),
+				(int) ( $usage['cached_tokens'] ?? 0 )
+			)
+		);
+		\WP_CLI::success( (string) $res['message'] );
+	}
+
+	/**
 	 * Selectively import legacy TranslatePress translations (`status=2` human-only by default).
 	 *
 	 * ## OPTIONS

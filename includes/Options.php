@@ -103,6 +103,14 @@ final class Options {
 			'queue_batch_size'        => 2,
 			'fetch_timeout'           => 30, // v1.4.4 configurable internal HTML fetch timeout (10..120s, helps slow Elementor/heavy sites)
 
+			// v1.5.0 Mode B token diet + concurrent pipeline.
+			'pipeline_pages'          => 10, // 1..30 pages claimed per pipeline iteration (all pending langs of each page)
+			'fetch_concurrency'       => 4,  // 1..8 parallel source-HTML fetches
+			'llm_concurrency'         => 8,  // 1..16 parallel LLM requests (auto-halved on HTTP 429/5xx)
+			'multi_lang_requests'     => 1,  // 1 = one LLM request returns every pending language for a chunk
+			'prefetch_scheduled'      => 1,  // 1 = pre-translate scheduled (`future`) posts before they go live
+			'tick_time_budget'        => 45, // 10..120 s wall-clock budget per cron/HTTP pipeline tick (WP-CLI is unbounded)
+
 			// Mode A zero-API-key untranslated change email digest (v1.1.0).
 			'notify_mode'             => 'daily', // daily | debounce_30m | off
 			'notify_email'            => '',      // empty = auto fallback to WP site admin_email
@@ -197,6 +205,35 @@ final class Options {
 	}
 
 	/**
+	 * v1.5.0 Mode B pipeline integer settings with inclusive `[min, max]` ranges (C4 contract).
+	 *
+	 * @return array<string,array{0:int,1:int}>
+	 */
+	public static function pipelineIntRanges(): array {
+		return array(
+			'pipeline_pages'    => array( 1, 30 ),
+			'fetch_concurrency' => array( 1, 8 ),
+			'llm_concurrency'   => array( 1, 16 ),
+			'tick_time_budget'  => array( 10, 120 ),
+		);
+	}
+
+	/**
+	 * Read a v1.5.0 pipeline integer setting clamped to its contract range (defensive against stale/invalid stored values).
+	 *
+	 * @param string $key Setting key (`pipeline_pages` | `fetch_concurrency` | `llm_concurrency` | `tick_time_budget`).
+	 */
+	public static function pipelineInt( string $key ): int {
+		$ranges   = self::pipelineIntRanges();
+		$defaults = self::defaults();
+		$val      = (int) self::get( $key, $defaults[ $key ] ?? 1 );
+		if ( ! isset( $ranges[ $key ] ) ) {
+			return $val;
+		}
+		return max( $ranges[ $key ][0], min( $ranges[ $key ][1], $val ) );
+	}
+
+	/**
 	 * Strict sanitizer for WP Settings API & REST partial updates.
 	 *
 	 * @param mixed $input Raw input.
@@ -230,6 +267,8 @@ final class Options {
 			'cache_synergy',
 			'github_updates',
 			'wipe_on_uninstall',
+			'multi_lang_requests',
+			'prefetch_scheduled',
 		);
 
 		$isFormPost = ! empty( $in['_evot_form_submit'] );
@@ -405,6 +444,11 @@ final class Options {
 		}
 		if ( isset( $in['fetch_timeout'] ) ) {
 			$clean['fetch_timeout'] = max( 10, min( 120, (int) $in['fetch_timeout'] ) );
+		}
+		foreach ( self::pipelineIntRanges() as $pk => $range ) {
+			if ( isset( $in[ $pk ] ) && is_scalar( $in[ $pk ] ) ) {
+				$clean[ $pk ] = max( $range[0], min( $range[1], (int) $in[ $pk ] ) );
+			}
 		}
 		if ( isset( $in['llm_tone'] ) && in_array( $in['llm_tone'], array( 'editorial', 'b2b_trade', 'conversion', 'literal' ), true ) ) {
 			$clean['llm_tone'] = $in['llm_tone'];
