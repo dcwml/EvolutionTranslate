@@ -95,9 +95,22 @@ final class BundleStore {
 			KEY lang_post (lang, post_id)
 		) {$charset};";
 
+		// v1.5.0 translation-memory skeleton index (only segments with variable numbers/SKU codes are indexed).
+		$tmTbl = $wpdb->prefix . 'evot_tm';
+		$sql4  = "CREATE TABLE {$tmTbl} (
+			id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+			lang VARCHAR(12) NOT NULL,
+			seg_hash CHAR(40) NOT NULL,
+			skel_hash CHAR(40) NOT NULL,
+			PRIMARY KEY  (id),
+			UNIQUE KEY lang_hash (lang, seg_hash),
+			KEY lang_skel (lang, skel_hash)
+		) {$charset};";
+
 		dbDelta( $sql1 );
 		dbDelta( $sql2 );
 		dbDelta( $sql3 );
+		dbDelta( $sql4 );
 		self::ensureCacheDir();
 	}
 
@@ -561,6 +574,7 @@ final class BundleStore {
 			);
 		}
 
+		$tmRows    = array();
 		$lockedSet = array();
 		if ( ! empty( $checkHashes ) && is_object( $wpdb ) ) {
 			$existingDetails = self::getSegmentsDetail( $lang, array_keys( $checkHashes ) );
@@ -616,7 +630,16 @@ final class BundleStore {
 			);
 			if ( false !== $qRes ) {
 				++$saved;
+				$tmRows[] = array(
+					'seg_hash' => $hash,
+					'source'   => $row['src'],
+				);
 			}
+		}
+
+		// v1.5.0: keep the translation-memory skeleton index in sync (one batched upsert, no-op when class not loaded).
+		if ( ! empty( $tmRows ) && is_object( $wpdb ) && class_exists( TranslationMemory::class ) ) {
+			TranslationMemory::indexSegments( $lang, $tmRows );
 		}
 
 		if ( $compileSnapshots && $saved > 0 ) {
@@ -628,6 +651,55 @@ final class BundleStore {
 			'skipped_locked' => $locked,
 			'invalid'        => $bad,
 		);
+	}
+
+	/**
+	 * Upsert translation-memory skeleton index rows `[seg_hash => skel_hash]` for `$lang` (v1.5.0).
+	 * Batched multi-row `INSERT ... ON DUPLICATE KEY UPDATE` in chunks of 200 rows.
+	 *
+	 * @param string               $lang       Target language.
+	 * @param array<string,string> $skelByHash `[seg_hash => skel_hash]` (both 40-char lowercase hex).
+	 * @return int Rows sent.
+	 */
+	public static function indexSkeletons( string $lang, array $skelByHash ): int {
+		global $wpdb;
+		$lang = sanitize_key( $lang );
+		if ( '' === $lang || empty( $skelByHash ) || ! is_object( $wpdb ) ) {
+			return 0;
+		}
+		$clean = array();
+		foreach ( $skelByHash as $h => $sk ) {
+			$h  = strtolower( (string) $h );
+			$sk = strtolower( (string) $sk );
+			if ( 1 === preg_match( '/^[a-f0-9]{40}$/', $h ) && 1 === preg_match( '/^[a-f0-9]{40}$/', $sk ) ) {
+				$clean[ $h ] = $sk;
+			}
+		}
+		if ( empty( $clean ) ) {
+			return 0;
+		}
+		$tmTbl = $wpdb->prefix . 'evot_tm';
+		$sent  = 0;
+		foreach ( array_chunk( $clean, 200, true ) as $chunk ) {
+			$values = array();
+			$args   = array();
+			foreach ( $chunk as $h => $sk ) {
+				$values[] = '(%s, %s, %s)';
+				$args[]   = $lang;
+				$args[]   = $h;
+				$args[]   = $sk;
+			}
+			$res = $wpdb->query(
+				$wpdb->prepare(
+					"INSERT INTO {$tmTbl} (lang, seg_hash, skel_hash) VALUES " . implode( ', ', $values ) . ' ON DUPLICATE KEY UPDATE skel_hash = VALUES(skel_hash)', // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+					$args
+				)
+			);
+			if ( false !== $res ) {
+				$sent += count( $chunk );
+			}
+		}
+		return $sent;
 	}
 
 	/**

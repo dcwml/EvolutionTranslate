@@ -86,17 +86,22 @@ final class Glossary {
 	/**
 	 * Build strict dual-track (Q8 Transcreation + Q11 <b1>/<a1> Block Reordering + v1.2.0 Register & Tone) instructions.
 	 *
-	 * @param string              $lang      Target language code.
-	 * @param array<string,mixed> $overrides Optional unsaved UI overrides (`llm_tone`, `llm_custom_prompt`, `brand_context`).
+	 * v1.5.0 token diet: when `$relevantText` is non-empty (e.g. the concatenated sources of the current request),
+	 * only protected terms / glossary pairs that occur in it (case-insensitive) are listed. With `$relevantText === ''`
+	 * the output is byte-identical to v1.4.x.
+	 *
+	 * @param string              $lang         Target language code.
+	 * @param array<string,mixed> $overrides    Optional unsaved UI overrides (`llm_tone`, `llm_custom_prompt`, `brand_context`).
+	 * @param string              $relevantText Optional source text used to filter protected terms & glossary pairs.
 	 */
-	public static function buildPromptRules( string $lang, array $overrides = array() ): string {
+	public static function buildPromptRules( string $lang, array $overrides = array(), string $relevantText = '' ): string {
 		$info          = Languages::get( $lang );
 		$langLabel     = $info ? "{$info['name_en']} ({$info['native']}, locale {$info['locale']})" : $lang;
 		$brandCtx      = trim( (string) ( $overrides['brand_context'] ?? Options::get( 'brand_context', '' ) ) );
 		$tone          = (string) ( $overrides['llm_tone'] ?? Options::get( 'llm_tone', 'editorial' ) );
 		$customPrompt  = trim( (string) ( $overrides['llm_custom_prompt'] ?? Options::get( 'llm_custom_prompt', '' ) ) );
-		$protected     = self::protectedTerms();
-		$pairs         = self::pairsForLang( $lang );
+		$protected     = self::filterTermsForText( self::protectedTerms(), $relevantText );
+		$pairs         = self::filterPairsForText( self::pairsForLang( $lang ), $relevantText );
 		$transcreation = (bool) Options::get( 'transcreation_seo', 1 );
 
 		$lines   = array();
@@ -130,6 +135,138 @@ final class Glossary {
 		}
 
 		return implode( "\n", $lines );
+	}
+
+	/**
+	 * Build ONE rule block for a multi-language request (v1.5.0): shared rules (tone, brand context, Track A/B,
+	 * SKU rule, filtered protected terms, owner notes) appear once, followed by a compact per-language block
+	 * (label, register guide, filtered glossary pairs). Deterministic: identical inputs => byte-identical output,
+	 * so provider-side prompt prefix caching keeps hitting.
+	 *
+	 * @param array<int,string>   $langs        Target language codes (deduplicated, order preserved).
+	 * @param array<string,mixed> $overrides    Optional unsaved UI overrides (`llm_tone`, `llm_custom_prompt`, `brand_context`).
+	 * @param string              $relevantText Optional source text used to filter protected terms & glossary pairs.
+	 */
+	public static function buildMultiLangPromptRules( array $langs, array $overrides = array(), string $relevantText = '' ): string {
+		$codes = array();
+		foreach ( $langs as $lc ) {
+			$lc = sanitize_key( (string) $lc );
+			if ( '' !== $lc && ! in_array( $lc, $codes, true ) ) {
+				$codes[] = $lc;
+			}
+		}
+		if ( empty( $codes ) ) {
+			return '';
+		}
+
+		$brandCtx      = trim( (string) ( $overrides['brand_context'] ?? Options::get( 'brand_context', '' ) ) );
+		$tone          = (string) ( $overrides['llm_tone'] ?? Options::get( 'llm_tone', 'editorial' ) );
+		$customPrompt  = trim( (string) ( $overrides['llm_custom_prompt'] ?? Options::get( 'llm_custom_prompt', '' ) ) );
+		$protected     = self::filterTermsForText( self::protectedTerms(), $relevantText );
+		$transcreation = (bool) Options::get( 'transcreation_seo', 1 );
+
+		$labels = array();
+		foreach ( $codes as $lc ) {
+			$labels[] = $lc . ' = ' . self::langLabel( $lc );
+		}
+
+		$lines   = array();
+		$lines[] = 'Target Languages: ' . implode( '; ', $labels ) . '.';
+		$lines[] = self::toneInstruction( $tone );
+		if ( '' !== $brandCtx ) {
+			$lines[] = "Site & Brand Context: {$brandCtx}";
+		}
+		$lines[] = 'Dual-Track Localization Rules (apply to EVERY target language):';
+		if ( $transcreation ) {
+			$lines[] = '1. TRACK A (SEO/GEO Transcreation — role = title | meta_desc | jsonld): Do NOT translate literally word-for-word. Rewrite using high-intent native buyer search keywords in the target market while STRICTLY respecting Google display limits (title <= 65 characters, meta_desc <= 158 characters) AND ALWAYS keeping the brand name intact if present in the source.';
+		} else {
+			$lines[] = '1. Keep SEO title <= 65 characters (preserving brand name if present) and meta_desc <= 158 characters.';
+		}
+		$lines[] = '2. TRACK B (Whole-Sentence Block & Inline Tag Reordering — role = block | body | alt | attr | js_ui): Perform idiomatic page-context semantic localization with consistent core terminology across every segment. When an input contains numbered inline placeholders like `<b1>...</b1>`, `<a1>...</a1>`, `<em1>...</em1>`, or `<span1>...</span1>`, you MUST preserve every placeholder tag pair intact, and you MAY freely reorder them to produce 100% natural target-language sentence word order. Never invent, drop, or rename HTML tags. Keep `{count}`-style placeholders intact.';
+		$lines[] = '3. Preserve ALL model/SKU codes (e.g. M205, B100, CT01, 40HQ, 20GP), percentages, certifications (ISO 9001, FSC-C000000, BS 5852, CAL 117), dimensions, emails, and phone numbers verbatim.';
+		if ( $protected ) {
+			$lines[] = '4. Protected Brand/Entity Terms (MUST keep verbatim whenever present in source): ' . implode( ', ', $protected ) . '.';
+		}
+		$lines[] = 'Per-Language Register & Glossary:';
+		foreach ( $codes as $lc ) {
+			$lines[] = '[' . $lc . '] ' . self::langLabel( $lc );
+			$lines[] = '- Language Register & Idiom Guide: ' . self::languageStyleGuide( $lc );
+			$pairs = self::filterPairsForText( self::pairsForLang( $lc ), $relevantText );
+			if ( $pairs ) {
+				$gParts = array();
+				foreach ( $pairs as $k => $v ) {
+					$gParts[] = "\"{$k}\" => \"{$v}\"";
+				}
+				$lines[] = '- Mandatory Domain Glossary: ' . implode( '; ', $gParts ) . '.';
+			}
+		}
+		if ( '' !== $customPrompt ) {
+			$lines[] = 'Site Owner Custom Style & Correction Notes (highest priority, all languages): ' . $customPrompt;
+		}
+
+		return implode( "\n", $lines );
+	}
+
+	/**
+	 * Human-readable language label used in prompt rules (`Spanish (Español, locale es_ES)`).
+	 */
+	public static function langLabel( string $lang ): string {
+		$info = Languages::get( $lang );
+		return $info ? "{$info['name_en']} ({$info['native']}, locale {$info['locale']})" : $lang;
+	}
+
+	/**
+	 * Keep only terms that occur (case-insensitive substring) in `$text`. Empty `$text` = no filtering.
+	 *
+	 * @param array<int,string> $terms Terms.
+	 * @param string            $text  Relevant source text.
+	 * @return array<int,string>
+	 */
+	public static function filterTermsForText( array $terms, string $text ): array {
+		if ( '' === $text ) {
+			return $terms;
+		}
+		$hay = self::foldForMatch( $text );
+		$out = array();
+		foreach ( $terms as $t ) {
+			$t = (string) $t;
+			$n = self::foldForMatch( $t );
+			if ( '' !== $n && false !== strpos( $hay, $n ) ) {
+				$out[] = $t;
+			}
+		}
+		return $out;
+	}
+
+	/**
+	 * Keep only glossary pairs whose source term occurs (case-insensitive substring) in `$text`. Empty `$text` = no filtering.
+	 *
+	 * @param array<string,string> $pairs Glossary `[term => translation]`.
+	 * @param string               $text  Relevant source text.
+	 * @return array<string,string>
+	 */
+	public static function filterPairsForText( array $pairs, string $text ): array {
+		if ( '' === $text ) {
+			return $pairs;
+		}
+		$hay = self::foldForMatch( $text );
+		$out = array();
+		foreach ( $pairs as $k => $v ) {
+			$n = self::foldForMatch( (string) $k );
+			if ( '' !== $n && false !== strpos( $hay, $n ) ) {
+				$out[ (string) $k ] = $v;
+			}
+		}
+		return $out;
+	}
+
+	/**
+	 * Case-fold + entity-decode + whitespace-collapse a string for substring matching.
+	 */
+	private static function foldForMatch( string $text ): string {
+		$t = html_entity_decode( $text, ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+		$t = (string) preg_replace( '/\s+/u', ' ', trim( $t ) );
+		return function_exists( 'mb_strtolower' ) ? mb_strtolower( $t, 'UTF-8' ) : strtolower( $t );
 	}
 
 	/**
