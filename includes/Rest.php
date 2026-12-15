@@ -503,7 +503,13 @@ final class Rest {
 			$p = $request->get_param( $key );
 			return null !== $p ? $p : $default;
 		};
-		return new \WP_REST_Response( WorkPackages::claim( WorkPackages::parseClaimArgs( $getArg ) ), 200 );
+		$res    = WorkPackages::claim( WorkPackages::parseClaimArgs( $getArg ) );
+		$status = ( empty( $res['ok'] ) && 'evot_work_busy' === (string) ( $res['code'] ?? '' ) ) ? 503 : 200;
+		$resp   = new \WP_REST_Response( $res, $status );
+		if ( 503 === $status && method_exists( $resp, 'header' ) ) {
+			$resp->header( 'Retry-After', '2' );
+		}
+		return $resp;
 	}
 
 	/**
@@ -512,8 +518,13 @@ final class Rest {
 	 */
 	public static function postWorkSubmit( \WP_REST_Request $request ): \WP_REST_Response {
 		self::loadWorkPackages();
-		$res = WorkPackages::submit( (array) $request->get_json_params() );
-		return new \WP_REST_Response( $res['body'], (int) $res['status'] );
+		$res    = WorkPackages::submit( (array) $request->get_json_params() );
+		$status = (int) $res['status'];
+		$resp   = new \WP_REST_Response( $res['body'], $status );
+		if ( 503 === $status && method_exists( $resp, 'header' ) ) {
+			$resp->header( 'Retry-After', '2' );
+		}
+		return $resp;
 	}
 
 	/**
@@ -792,6 +803,7 @@ final class Rest {
 		$failedPosts  = array();
 		$clearedQueue = false;
 		$scannedPosts = 0;
+		$queueReasons = self::loadActiveQueueReasons( $postIds, $targets );
 		foreach ( $postIds as $pid ) {
 			++$scannedPosts;
 			$pid     = (int) $pid;
@@ -808,9 +820,14 @@ final class Rest {
 				);
 			}
 
-			// Only self-heal queue rows when fetch genuinely succeeded (never drain queue on `local_fallback`, `suspicious_drop`, or failed fetch!).
+			// Only self-heal queue rows when fetch genuinely succeeded (never drain queue on `local_fallback`, `suspicious_drop`, failed fetch,
+			// or explicit `retranslate` / `retranslate_all` jobs!).
 			if ( $fetchOk ) {
 				foreach ( $b['lang_status'] as $lc => $st ) {
+					$qReason = (string) ( $queueReasons[ $pid ][ (string) $lc ] ?? '' );
+					if ( 'retranslate' === $qReason || 'retranslate_all' === $qReason ) {
+						continue;
+					}
 					if ( (int) ( $st['total'] ?? 0 ) > 0 && 0 === (int) ( $st['dirty_count'] ?? 0 ) ) {
 						if ( QueueWorker::markPostLangDone( $pid, (string) $lc ) > 0 ) {
 							$clearedQueue = true;
@@ -1030,7 +1047,12 @@ final class Rest {
 		$cleared = false;
 		if ( ! empty( $bundle['fetch_ok'] ) ) {
 			if ( $resolvedId > 0 ) {
+				$queueReasons = self::loadActiveQueueReasons( array( $resolvedId ), $targets );
 				foreach ( $bundle['lang_status'] as $lc => $st ) {
+					$qReason = (string) ( $queueReasons[ $resolvedId ][ (string) $lc ] ?? '' );
+					if ( 'retranslate' === $qReason || 'retranslate_all' === $qReason ) {
+						continue;
+					}
 					if ( (int) ( $st['total'] ?? 0 ) > 0 && 0 === (int) ( $st['dirty_count'] ?? 0 ) ) {
 						if ( QueueWorker::markPostLangDone( $resolvedId, (string) $lc ) > 0 ) {
 							$cleared = true;
@@ -1498,12 +1520,65 @@ final class Rest {
 
 	/**
 	 * 12) POST `/queue/run`: Process pending queue jobs immediately.
+	 *
+	 * When `limit` is omitted or <= 0, delegates to the v1.5 concurrent multi-page `Pipeline::run()` using `pipeline_pages`
+	 * (or explicit `max_pages`). Explicit positive `limit` keeps legacy `QueueWorker::processTick($limit)` row-cap behavior.
 	 */
 	public static function postQueueRun( \WP_REST_Request $request ): \WP_REST_Response {
-		$data  = (array) $request->get_json_params();
-		$limit = isset( $data['limit'] ) ? max( 1, min( 10, (int) $data['limit'] ) ) : (int) Options::get( 'queue_batch_size', 2 );
-		$res   = QueueWorker::processTick( $limit );
+		$data     = (array) $request->get_json_params();
+		$rawLimit = array_key_exists( 'limit', $data ) ? (int) $data['limit'] : 0;
+		if ( $rawLimit > 0 ) {
+			$res = QueueWorker::processTick( max( 1, min( 10, $rawLimit ) ) );
+			return new \WP_REST_Response( $res, 200 );
+		}
+		if ( ! class_exists( __NAMESPACE__ . '\\Pipeline' ) && is_file( __DIR__ . '/Pipeline.php' ) ) {
+			require_once __DIR__ . '/Pipeline.php';
+		}
+		$maxPages = isset( $data['max_pages'] ) && (int) $data['max_pages'] > 0
+			? max( 1, min( 30, (int) $data['max_pages'] ) )
+			: Options::pipelineInt( 'pipeline_pages' );
+		$res = Pipeline::run(
+			array(
+				'max_pages' => $maxPages,
+				'unbounded' => false,
+			)
+		);
 		return new \WP_REST_Response( $res, 200 );
+	}
+
+	/**
+	 * Load active (`pending`/`failed`/`processing`) queue reasons keyed by `[post_id][lang]` so read/recheck endpoints
+	 * never auto-complete explicit `retranslate` / `retranslate_all` jobs.
+	 *
+	 * @param array<int,int>    $postIds Post IDs.
+	 * @param array<int,string> $langs   Target language codes.
+	 * @return array<int,array<string,string>>
+	 */
+	private static function loadActiveQueueReasons( array $postIds, array $langs ): array {
+		global $wpdb;
+		if ( empty( $postIds ) || empty( $langs ) || ! is_object( $wpdb ) || ! method_exists( $wpdb, 'get_results' ) || ! method_exists( $wpdb, 'prepare' ) ) {
+			return array();
+		}
+		$pids   = array_values( array_unique( array_filter( array_map( 'intval', $postIds ) ) ) );
+		$lclean = array_values( array_unique( array_filter( array_map( 'sanitize_key', $langs ) ) ) );
+		if ( empty( $pids ) || empty( $lclean ) ) {
+			return array();
+		}
+		$qTbl = $wpdb->prefix . 'evot_queue';
+		$pPh  = implode( ',', array_fill( 0, count( $pids ), '%d' ) );
+		$lPh  = implode( ',', array_fill( 0, count( $lclean ), '%s' ) );
+		$sql  = "SELECT post_id, lang, reason FROM {$qTbl} WHERE post_id IN ({$pPh}) AND lang IN ({$lPh}) AND status IN ('pending','failed','processing')";
+		$rows = $wpdb->get_results( $wpdb->prepare( $sql, array_merge( $pids, $lclean ) ), ARRAY_A );
+		$map  = array();
+		foreach ( (array) $rows as $r ) {
+			$rpid  = (int) ( $r['post_id'] ?? 0 );
+			$rlang = sanitize_key( (string) ( $r['lang'] ?? '' ) );
+			$rreas = (string) ( $r['reason'] ?? '' );
+			if ( $rpid > 0 && '' !== $rlang ) {
+				$map[ $rpid ][ $rlang ] = $rreas;
+			}
+		}
+		return $map;
 	}
 
 	/**

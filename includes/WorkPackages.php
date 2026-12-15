@@ -16,13 +16,16 @@ defined( 'ABSPATH' ) || exit;
 
 final class WorkPackages {
 
-	const LEASE_TTL         = 600;  // 10 minutes of exclusive claim.
-	const RECORD_TTL        = 2400; // Package stays resolvable for late submits (40 minutes).
-	const INDEX_OPT         = 'evot_work_leases';
-	const LEASE_PREFIX      = 'evot_work_lease_';
-	const DEFAULT_MAX_ITEMS = 300;
-	const DEFAULT_MAX_CHARS = 60000;
-	const FORMAT_LEGEND     = 'items[]: id=short id, s=source, c=ctx (omitted=body), l=missing langs (omitted=all package langs), tm=memory hint {src,<lang>:dst} (minimal-edit it). Submit: POST /work/submit {"pkg":"<pkg>","t":{"<id>":{"<lang>":"<translation>"}}}';
+	const LEASE_TTL            = 600;  // 10 minutes of exclusive claim.
+	const RECORD_TTL           = 2400; // Package stays resolvable for late submits (40 minutes).
+	const INDEX_OPT            = 'evot_work_leases';
+	const LEASE_PREFIX         = 'evot_work_lease_';
+	const DEFAULT_MAX_ITEMS    = 300;
+	const DEFAULT_MAX_CHARS    = 60000;
+	const MAX_CLAIM_PASSES     = 3;
+	const MAX_CLAIM_SCAN_POSTS = 30;
+	const RT_PROGRESS_META     = '_evot_rt_progress';
+	const FORMAT_LEGEND        = 'items[]: id=short id, s=source, c=ctx (omitted=body), l=missing langs (omitted=all package langs), tm=memory hint {src,<lang>:dst} (minimal-edit it). Submit: POST /work/submit {"pkg":"<pkg>","t":{"<id>":{"<lang>":"<translation>"}}}';
 
 	/**
 	 * Normalize raw request arguments for `/work`.
@@ -31,13 +34,44 @@ final class WorkPackages {
 	 * @return array<string,mixed>
 	 */
 	public static function parseClaimArgs( callable $getArg ): array {
-		$langReq = sanitize_key( (string) $getArg( 'lang', 'all' ) );
-		$langs   = array();
-		if ( '' !== $langReq && 'all' !== $langReq ) {
-			foreach ( preg_split( '/[\s,]+/', (string) $getArg( 'lang', '' ), -1, PREG_SPLIT_NO_EMPTY ) as $lc ) {
-				$lc = sanitize_key( (string) $lc );
-				if ( '' !== $lc ) {
-					$langs[] = $lc;
+		$rawLang = $getArg( 'lang', null );
+		if ( null === $rawLang || '' === $rawLang || array() === $rawLang ) {
+			$rawLang = $getArg( 'langs', 'all' );
+		}
+		$langs = array();
+		if ( is_array( $rawLang ) ) {
+			$hasAll = false;
+			foreach ( $rawLang as $item ) {
+				if ( ! is_scalar( $item ) ) {
+					continue;
+				}
+				foreach ( preg_split( '/[\s,]+/', (string) $item, -1, PREG_SPLIT_NO_EMPTY ) as $part ) {
+					$lc = sanitize_key( (string) $part );
+					if ( 'all' === $lc ) {
+						$hasAll = true;
+						break 2;
+					}
+					if ( '' !== $lc && ! in_array( $lc, $langs, true ) ) {
+						$langs[] = $lc;
+					}
+				}
+			}
+			if ( $hasAll ) {
+				$langs = array();
+			}
+		} elseif ( is_scalar( $rawLang ) ) {
+			$rawStr  = (string) $rawLang;
+			$langReq = sanitize_key( $rawStr );
+			if ( '' !== $langReq && 'all' !== $langReq ) {
+				foreach ( preg_split( '/[\s,]+/', $rawStr, -1, PREG_SPLIT_NO_EMPTY ) as $lc ) {
+					$lc = sanitize_key( (string) $lc );
+					if ( 'all' === $lc ) {
+						$langs = array();
+						break;
+					}
+					if ( '' !== $lc && ! in_array( $lc, $langs, true ) ) {
+						$langs[] = $lc;
+					}
 				}
 			}
 		}
@@ -73,10 +107,19 @@ final class WorkPackages {
 		}
 
 		// 1) Work list: explicit post_ids, else pending queue rows (scheduled_prefetch last = lowest priority).
-		$work = array();
+		$work          = array();
+		$needReasonIds = array();
 		if ( ! empty( $explicit ) ) {
 			foreach ( $explicit as $pid ) {
-				$work[ (int) $pid ] = array( 'langs' => $langs, 'reason' => 'manual', 'updated' => '', 'explicit' => true );
+				$pid          = (int) $pid;
+				$work[ $pid ] = array(
+					'langs'           => $langs,
+					'reason'          => 'manual',
+					'reasons_by_lang' => array(),
+					'updated'         => '',
+					'explicit'        => true,
+				);
+				$needReasonIds[] = $pid;
 			}
 		} else {
 			$sum   = QueueWorker::getPendingSummary( 500 );
@@ -87,11 +130,16 @@ final class WorkPackages {
 				if ( $pid <= 0 || empty( $pl ) ) {
 					continue;
 				}
+				$rByLang = isset( $it['reasons_by_lang'] ) && is_array( $it['reasons_by_lang'] ) ? $it['reasons_by_lang'] : array();
+				if ( empty( $rByLang ) ) {
+					$needReasonIds[] = $pid;
+				}
 				$row = array(
-					'langs'    => $pl,
-					'reason'   => (string) ( $it['reason'] ?? '' ),
-					'updated'  => (string) ( $it['updated_at'] ?? '' ),
-					'explicit' => false,
+					'langs'           => $pl,
+					'reason'          => (string) ( $it['reason'] ?? '' ),
+					'reasons_by_lang' => $rByLang,
+					'updated'         => (string) ( $it['updated_at'] ?? '' ),
+					'explicit'        => false,
 				);
 				if ( 'scheduled_prefetch' === $row['reason'] ) {
 					$sched[ $pid ] = $row;
@@ -105,188 +153,315 @@ final class WorkPackages {
 				}
 			}
 		}
-
-		// 2) Scan posts (index-first, fetch only when stale) and collect deduped dirty candidates.
-		$leased     = self::activeLeasedPairs();
-		$cand       = array();
-		$chars      = 0;
-		$failed     = array();
-		$postMeta   = array();
-		$more        = false;
-		$skipLeased  = 0;
-		$full        = false;
-		$drainedAny  = false;
-		foreach ( $work as $pid => $w ) {
-			if ( $full ) {
-				$more = true;
-				break;
-			}
-			if ( ! empty( $postMeta ) && ( microtime( true ) - $t0 ) > $budget ) {
-				$more = true;
-				break;
-			}
-			$scan = self::scanPost( (int) $pid, $w );
-			if ( empty( $scan['ok'] ) ) {
-				$failed[] = array(
-					'post_id' => (int) $pid,
-					'error'   => (string) ( $scan['error'] ?? 'fetch_failed' ),
-				);
-				continue;
-			}
-			$cleanLangs = array();
-			foreach ( $w['langs'] as $lc ) {
-				if ( $scan['total'] > 0 && empty( $scan['dirty'][ $lc ] ) ) {
-					if ( QueueWorker::markPostLangDone( (int) $pid, (string) $lc ) > 0 ) {
-						$drainedAny = true;
-					}
-					$cleanLangs[] = $lc;
-				}
-			}
-			if ( ! empty( $cleanLangs ) && empty( $scan['scheduled'] ) ) {
-				DomExtractor::updateCoverageFromIndex( (int) $pid, $cleanLangs );
-				CacheBridge::purgePost( (int) $pid, $cleanLangs );
-			}
-			$postMeta[ (int) $pid ] = array( 'sch' => ! empty( $scan['scheduled'] ) );
-			foreach ( $w['langs'] as $lc ) {
-				foreach ( (array) ( $scan['dirty'][ $lc ] ?? array() ) as $h ) {
-					if ( isset( $leased[ $h ][ $lc ] ) ) {
-						++$skipLeased;
-						continue;
-					}
-					if ( ! isset( $cand[ $h ] ) ) {
-						if ( count( $cand ) >= $maxItems || $chars >= $maxChars ) {
-							$full = true;
-							continue;
+		if ( ! empty( $needReasonIds ) ) {
+			$qReasons = self::loadActiveQueueReasons( $needReasonIds, $langs );
+			foreach ( $qReasons as $qpid => $lMap ) {
+				if ( isset( $work[ $qpid ] ) ) {
+					foreach ( $lMap as $qlc => $qReason ) {
+						if ( ! isset( $work[ $qpid ]['reasons_by_lang'][ $qlc ] ) || '' === (string) $work[ $qpid ]['reasons_by_lang'][ $qlc ] ) {
+							$work[ $qpid ]['reasons_by_lang'][ $qlc ] = $qReason;
 						}
-						$seg        = $scan['segs'][ $h ] ?? null;
-						if ( ! is_array( $seg ) ) {
-							continue;
-						}
-						$cand[ $h ] = array(
-							'c' => (string) ( $seg[0] ?? 'body' ),
-							's' => (string) ( $seg[1] ?? '' ),
-							'l' => array(),
-							'p' => array(),
-						);
-						$chars     += strlen( $cand[ $h ]['s'] );
 					}
-					$cand[ $h ]['l'][ $lc ]  = true;
-					$cand[ $h ]['p'][ $pid ] = true;
 				}
 			}
 		}
 
-		// 2b) Registered 0-SQL JS dictionary strings (virtual post 0), only for queue-driven claims.
-		if ( empty( $explicit ) && ! empty( $args['include_js'] ) && ! $full && class_exists( __NAMESPACE__ . '\\FormBridge' ) ) {
-			$jsSegs = array();
-			foreach ( FormBridge::allRegisteredStrings() as $jsText ) {
-				$norm = BundleStore::normalize( (string) $jsText );
-				if ( '' === $norm || Glossary::isNonTranslatableToken( $norm ) ) {
+		// 2) Bounded multi-pass scan + autofill loop (read-only lease pre-filter outside lock; never mutates lease index unlocked).
+		$leased       = self::activeLeasedPairs( false );
+		$cand         = array();
+		$failed       = array();
+		$postMeta     = array();
+		$more         = false;
+		$skipLeased   = 0;
+		$drainedAny   = false;
+		$autofilled   = 0;
+		$scanCache    = array();
+		$donePosts    = array();
+		$filledPairs  = array();
+		$scannedCount = 0;
+		$jsScanned    = false;
+		$maxScanPosts = ! empty( $explicit )
+			? max( self::MAX_CLAIM_SCAN_POSTS, count( $explicit ) )
+			: self::MAX_CLAIM_SCAN_POSTS;
+
+		for ( $pass = 0; $pass < self::MAX_CLAIM_PASSES; $pass++ ) {
+			$cand   = array();
+			$chars  = 0;
+			$full   = false;
+			$hitCap = false;
+
+			foreach ( $work as $pid => $w ) {
+				$pid = (int) $pid;
+				if ( isset( $donePosts[ $pid ] ) ) {
 					continue;
 				}
-				$jsSegs[ sha1( $norm ) ] = $norm;
-			}
-			if ( ! empty( $jsSegs ) ) {
-				foreach ( $langs as $lc ) {
-					$map = BundleStore::loadRenderMap( $lc, 0 );
-					foreach ( $jsSegs as $h => $norm ) {
-						if ( ( isset( $map[ $h ] ) && '' !== trim( (string) $map[ $h ] ) ) || isset( $leased[ $h ][ $lc ] ) ) {
+				if ( $full ) {
+					$hitCap = true;
+					break;
+				}
+				if ( ! empty( $postMeta ) && ( microtime( true ) - $t0 ) > $budget ) {
+					$hitCap = true;
+					break;
+				}
+				if ( ! isset( $scanCache[ $pid ] ) ) {
+					if ( $scannedCount >= $maxScanPosts ) {
+						$hitCap = true;
+						break;
+					}
+					$scan = self::scanPost( $pid, $w );
+					++$scannedCount;
+					if ( empty( $scan['ok'] ) ) {
+						$failed[]          = array(
+							'post_id' => $pid,
+							'error'   => (string) ( $scan['error'] ?? 'fetch_failed' ),
+						);
+						$donePosts[ $pid ] = true;
+						continue;
+					}
+					$cleanLangs = array();
+					$rtLangs    = array();
+					foreach ( $w['langs'] as $lc ) {
+						$lc       = (string) $lc;
+						$lcReason = self::langReason( $w, $lc );
+						if ( self::isRetranslateReason( $lcReason ) ) {
+							if ( $scan['total'] > 0 && empty( $scan['dirty'][ $lc ] ) ) {
+								// All segments are either human-locked (for `retranslate`, matching Pipeline `all_locked_protected`)
+								// or already recorded complete in `_evot_rt_progress` (for `retranslate_all`).
+								if ( QueueWorker::markPostLangDone( $pid, $lc, true ) > 0 ) {
+									$drainedAny = true;
+								}
+								if ( 'retranslate_all' === $lcReason ) {
+									self::clearRetranslateProgress( $pid, $lc );
+								}
+								continue;
+							}
+							$rtLangs[ $lc ] = $lcReason;
+							continue;
+						}
+						if ( $scan['total'] > 0 && empty( $scan['dirty'][ $lc ] ) ) {
+							if ( QueueWorker::markPostLangDone( $pid, $lc ) > 0 ) {
+								$drainedAny = true;
+							}
+							$cleanLangs[] = $lc;
+						}
+					}
+					if ( ! empty( $cleanLangs ) && empty( $scan['scheduled'] ) ) {
+						DomExtractor::updateCoverageFromIndex( $pid, $cleanLangs );
+						CacheBridge::purgePost( $pid, $cleanLangs );
+					}
+					$postMeta[ $pid ] = array( 'sch' => ! empty( $scan['scheduled'] ) );
+					if ( ! empty( $rtLangs ) ) {
+						$postMeta[ $pid ]['rt']     = $rtLangs;
+						$postMeta[ $pid ]['rt_ver'] = (string) ( $w['updated'] ?? '' );
+					}
+					$scanCache[ $pid ] = $scan;
+				} else {
+					$scan = $scanCache[ $pid ];
+				}
+
+				unset( $postMeta[ $pid ]['rt_partial'] );
+				$postSkippedCap    = false;
+				$skippedCapByLang  = array();
+				foreach ( $w['langs'] as $lc ) {
+					$lc       = (string) $lc;
+					$lcReason = self::langReason( $w, $lc );
+					$isRt     = self::isRetranslateReason( $lcReason );
+					foreach ( (array) ( $scan['dirty'][ $lc ] ?? array() ) as $h ) {
+						$h = (string) $h;
+						if ( isset( $filledPairs[ $h ][ $lc ] ) ) {
+							continue;
+						}
+						if ( isset( $leased[ $h ][ $lc ] ) ) {
+							++$skipLeased;
 							continue;
 						}
 						if ( ! isset( $cand[ $h ] ) ) {
-							if ( count( $cand ) >= $maxItems ) {
-								$more = true;
-								break 2;
+							if ( count( $cand ) >= $maxItems || $chars >= $maxChars ) {
+								$full                    = true;
+								$postSkippedCap          = true;
+								$skippedCapByLang[ $lc ] = true;
+								continue;
 							}
-							$cand[ $h ] = array( 'c' => 'js_ui', 's' => $norm, 'l' => array(), 'p' => array() );
+							$seg = $scan['segs'][ $h ] ?? null;
+							if ( ! is_array( $seg ) ) {
+								continue;
+							}
+							$cand[ $h ] = array(
+								'c'  => (string) ( $seg[0] ?? 'body' ),
+								's'  => (string) ( $seg[1] ?? '' ),
+								'l'  => array(),
+								'p'  => array(),
+								'rt' => array(),
+							);
+							$chars     += strlen( $cand[ $h ]['s'] );
 						}
-						$cand[ $h ]['l'][ $lc ] = true;
-						$cand[ $h ]['p'][0]     = true;
+						$cand[ $h ]['l'][ $lc ]  = true;
+						$cand[ $h ]['p'][ $pid ] = true;
+						if ( $isRt ) {
+							// If two posts share the same hash in one language, `retranslate_all` wins over `retranslate`.
+							if ( 'retranslate_all' !== ( $cand[ $h ]['rt'][ $lc ] ?? '' ) ) {
+								$cand[ $h ]['rt'][ $lc ] = $lcReason;
+							}
+						}
+					}
+				}
+				if ( ! $postSkippedCap ) {
+					$donePosts[ $pid ] = true;
+				}
+				foreach ( array_keys( $skippedCapByLang ) as $slc ) {
+					if ( isset( $postMeta[ $pid ]['rt'][ $slc ] ) ) {
+						$postMeta[ $pid ]['rt_partial'][ $slc ] = true;
 					}
 				}
 			}
-		}
-		if ( $full ) {
+
+			// 2b) Registered 0-SQL JS dictionary strings (virtual post 0), only for queue-driven claims.
+			if ( empty( $explicit ) && ! empty( $args['include_js'] ) && ! $full && ! $hitCap && ! $jsScanned && class_exists( __NAMESPACE__ . '\\FormBridge' ) ) {
+				$jsSegs = array();
+				foreach ( FormBridge::allRegisteredStrings() as $jsText ) {
+					$norm = BundleStore::normalize( (string) $jsText );
+					if ( '' === $norm || Glossary::isNonTranslatableToken( $norm ) ) {
+						continue;
+					}
+					$jsSegs[ sha1( $norm ) ] = $norm;
+				}
+				$jsCapped = false;
+				if ( ! empty( $jsSegs ) ) {
+					foreach ( $langs as $lc ) {
+						$map = BundleStore::loadRenderMap( $lc, 0 );
+						foreach ( $jsSegs as $h => $norm ) {
+							if ( isset( $filledPairs[ $h ][ $lc ] ) || ( isset( $map[ $h ] ) && '' !== trim( (string) $map[ $h ] ) ) || isset( $leased[ $h ][ $lc ] ) ) {
+								continue;
+							}
+							if ( ! isset( $cand[ $h ] ) ) {
+								if ( count( $cand ) >= $maxItems ) {
+									$jsCapped = true;
+									$hitCap   = true;
+									break 2;
+								}
+								$cand[ $h ] = array( 'c' => 'js_ui', 's' => $norm, 'l' => array(), 'p' => array(), 'rt' => array() );
+							}
+							$cand[ $h ]['l'][ $lc ] = true;
+							$cand[ $h ]['p'][0]     = true;
+						}
+					}
+				}
+				if ( ! $jsCapped ) {
+					$jsScanned = true;
+				}
+			}
+
+			// 3) Zero-risk autofill: non-translatable tokens verbatim + TranslationMemory (C2) fills (status=1, never locking human copy);
+			//    never autofill explicit `retranslate` / `retranslate_all` pairs.
+			$fills = array();
+			foreach ( $cand as $h => $c ) {
+				if ( Glossary::isNonTranslatableToken( $c['s'] ) ) {
+					$vChk = Glossary::validateIntegrity( $c['s'], $c['s'], $c['c'] );
+					if ( ! empty( $vChk['valid'] ) ) {
+						foreach ( array_keys( $c['l'] ) as $lc ) {
+							$lc = (string) $lc;
+							if ( ! empty( $c['rt'][ $lc ] ) ) {
+								continue;
+							}
+							$fills[]                    = self::entry( (string) $h, $c, $lc, $c['s'], 1, false );
+							$filledPairs[ $h ][ $lc ]   = true;
+							unset( $cand[ $h ]['l'][ $lc ] );
+						}
+						if ( empty( $cand[ $h ]['l'] ) ) {
+							unset( $cand[ $h ] );
+						}
+					}
+				}
+			}
+			if ( ! empty( $cand ) && class_exists( __NAMESPACE__ . '\\TranslationMemory' ) && method_exists( __NAMESPACE__ . '\\TranslationMemory', 'autofillMulti' ) ) {
+				$tmItems = array();
+				$tmLangs = array();
+				foreach ( $cand as $h => $c ) {
+					$nonRtLangs = array();
+					foreach ( array_keys( $c['l'] ) as $lc ) {
+						$lc = (string) $lc;
+						if ( empty( $c['rt'][ $lc ] ) ) {
+							$nonRtLangs[]   = $lc;
+							$tmLangs[ $lc ] = true;
+						}
+					}
+					if ( empty( $nonRtLangs ) ) {
+						continue;
+					}
+					$tmItems[] = array(
+						'seg_hash' => (string) $h,
+						'ctx'      => $c['c'],
+						'source'   => $c['s'],
+						'post_id'  => (int) array_key_first( $c['p'] ),
+					);
+				}
+				if ( ! empty( $tmItems ) && ! empty( $tmLangs ) ) {
+					$tmRes = array();
+					try {
+						$tmRes = (array) TranslationMemory::autofillMulti( array_values( array_intersect( $langs, array_keys( $tmLangs ) ) ), $tmItems );
+					} catch ( \Throwable $e ) {
+						self::log( 'TranslationMemory::autofillMulti failed: ' . $e->getMessage() );
+					}
+					foreach ( $tmRes as $lc => $r ) {
+						$lc = (string) $lc;
+						foreach ( (array) ( $r['filled'] ?? array() ) as $h => $dst ) {
+							if ( ! isset( $cand[ $h ]['l'][ $lc ] ) || ! empty( $cand[ $h ]['rt'][ $lc ] ) || '' === trim( (string) $dst ) ) {
+								continue;
+							}
+							$chk = Glossary::validateIntegrity( $cand[ $h ]['s'], (string) $dst, $cand[ $h ]['c'] );
+							if ( empty( $chk['valid'] ) ) {
+								continue;
+							}
+							// Always persist TM heuristic fills with status=1 and forceOverwriteLocked=false (never lock as status=2 human copy).
+							$fills[]                  = self::entry( (string) $h, $cand[ $h ], $lc, (string) $dst, 1, false );
+							$filledPairs[ $h ][ $lc ] = true;
+							unset( $cand[ $h ]['l'][ $lc ] );
+						}
+						foreach ( (array) ( $r['hints'] ?? array() ) as $h => $hint ) {
+							if ( ! isset( $cand[ $h ]['l'][ $lc ] ) || ! empty( $cand[ $h ]['rt'][ $lc ] ) || ! is_array( $hint ) || '' === (string) ( $hint['dst'] ?? '' ) ) {
+								continue;
+							}
+							$hSrc = (string) ( $hint['src'] ?? '' );
+							$hDst = (string) $hint['dst'];
+							if ( ! isset( $cand[ $h ]['tm'] ) ) {
+								$cand[ $h ]['tm'] = array( 'src' => $hSrc, $lc => $hDst );
+							} elseif ( $hSrc === (string) ( $cand[ $h ]['tm']['src'] ?? '' ) ) {
+								$cand[ $h ]['tm'][ $lc ] = $hDst;
+							} else {
+								$cand[ $h ]['tm'][ $lc ] = array( 'src' => $hSrc, 'dst' => $hDst );
+							}
+						}
+					}
+					foreach ( $cand as $h => $c ) {
+						if ( empty( $c['l'] ) ) {
+							unset( $cand[ $h ] );
+						}
+					}
+				}
+			}
+			if ( ! empty( $fills ) ) {
+				$autofilled += count( $fills );
+				$fillRes     = self::commit( $fills, $postMeta, true, false );
+				if ( (int) ( $fillRes['saved'] ?? 0 ) > 0 ) {
+					$drainedAny = false;
+				}
+			}
+
+			$hasUnconsumed = $full || $hitCap || ( count( $donePosts ) < count( $work ) );
+			if ( ! empty( $cand ) ) {
+				$more = $hasUnconsumed;
+				break;
+			}
+			if ( ! $hasUnconsumed ) {
+				$more = false;
+				break;
+			}
 			$more = true;
+			if ( ( microtime( true ) - $t0 ) > $budget ) {
+				break;
+			}
 		}
 
-		// 3) Zero-risk autofill: non-translatable tokens verbatim + TranslationMemory (C2) fills; keep fuzzy hints.
-		$fills = array();
-		foreach ( $cand as $h => $c ) {
-			if ( Glossary::isNonTranslatableToken( $c['s'] ) ) {
-				$vChk = Glossary::validateIntegrity( $c['s'], $c['s'], $c['c'] );
-				if ( ! empty( $vChk['valid'] ) ) {
-					foreach ( array_keys( $c['l'] ) as $lc ) {
-						$fills[] = self::entry( $h, $c, (string) $lc, $c['s'], 1 );
-					}
-					unset( $cand[ $h ] );
-				}
-			}
-		}
-		if ( ! empty( $cand ) && class_exists( __NAMESPACE__ . '\\TranslationMemory' ) && method_exists( __NAMESPACE__ . '\\TranslationMemory', 'autofillMulti' ) ) {
-			$tmItems = array();
-			foreach ( $cand as $h => $c ) {
-				$tmItems[] = array(
-					'seg_hash' => (string) $h,
-					'ctx'      => $c['c'],
-					'source'   => $c['s'],
-					'post_id'  => (int) array_key_first( $c['p'] ),
-				);
-			}
-			$tmLangs = array();
-			foreach ( $cand as $c ) {
-				foreach ( array_keys( $c['l'] ) as $lc ) {
-					$tmLangs[ $lc ] = true;
-				}
-			}
-			$tmRes = array();
-			try {
-				$tmRes = (array) TranslationMemory::autofillMulti( array_values( array_intersect( $langs, array_keys( $tmLangs ) ) ), $tmItems );
-			} catch ( \Throwable $e ) {
-				self::log( 'TranslationMemory::autofillMulti failed: ' . $e->getMessage() );
-			}
-			foreach ( $tmRes as $lc => $r ) {
-				$lc = (string) $lc;
-				foreach ( (array) ( $r['filled'] ?? array() ) as $h => $dst ) {
-					if ( ! isset( $cand[ $h ]['l'][ $lc ] ) || '' === trim( (string) $dst ) ) {
-						continue;
-					}
-					$chk = Glossary::validateIntegrity( $cand[ $h ]['s'], (string) $dst, $cand[ $h ]['c'] );
-					if ( empty( $chk['valid'] ) ) {
-						continue;
-					}
-					$donorSt = (int) ( $r['filled_from'][ $h ]['donor_status'] ?? 1 );
-					$fills[] = self::entry( (string) $h, $cand[ $h ], $lc, (string) $dst, max( 1, min( 2, $donorSt ) ) );
-					unset( $cand[ $h ]['l'][ $lc ] );
-				}
-				foreach ( (array) ( $r['hints'] ?? array() ) as $h => $hint ) {
-					if ( ! isset( $cand[ $h ]['l'][ $lc ] ) || ! is_array( $hint ) || '' === (string) ( $hint['dst'] ?? '' ) ) {
-						continue;
-					}
-					$hSrc = (string) ( $hint['src'] ?? '' );
-					$hDst = (string) $hint['dst'];
-					if ( ! isset( $cand[ $h ]['tm'] ) ) {
-						$cand[ $h ]['tm'] = array( 'src' => $hSrc, $lc => $hDst );
-					} elseif ( $hSrc === (string) ( $cand[ $h ]['tm']['src'] ?? '' ) ) {
-						$cand[ $h ]['tm'][ $lc ] = $hDst;
-					} else {
-						$cand[ $h ]['tm'][ $lc ] = array( 'src' => $hSrc, 'dst' => $hDst );
-					}
-				}
-			}
-			foreach ( $cand as $h => $c ) {
-				if ( empty( $c['l'] ) ) {
-					unset( $cand[ $h ] );
-				}
-			}
-		}
-		$autofilled = count( $fills );
-		if ( ! empty( $fills ) ) {
-			$fillRes = self::commit( $fills, $postMeta, true, false );
-			if ( (int) ( $fillRes['saved'] ?? 0 ) > 0 ) {
-				$drainedAny = false;
-			}
-		}
 		if ( $drainedAny && 0 === QueueWorker::countPendingPosts( true ) ) {
 			if ( class_exists( __NAMESPACE__ . '\\Notifier' ) ) {
 				Notifier::onQueueDrained();
@@ -296,15 +471,18 @@ final class WorkPackages {
 			}
 		}
 
-		// 4) Lock, re-check active leases (parallel claimers), assign short ids and persist the package record.
-		$locked = self::lock();
+		// 4) Lock, re-check active leases (parallel claimers), GC expired records under lock, assign short ids and persist the package record.
+		$lockState = self::lock();
+		if ( 'busy' === $lockState ) {
+			return self::busyBody();
+		}
 		try {
+			$leased = self::activeLeasedPairs( true );
 			if ( ! empty( $cand ) ) {
-				$leased = self::activeLeasedPairs();
 				foreach ( $cand as $h => $c ) {
 					foreach ( array_keys( $c['l'] ) as $lc ) {
 						if ( isset( $leased[ $h ][ $lc ] ) ) {
-							unset( $cand[ $h ]['l'][ $lc ] );
+							unset( $cand[ $h ]['l'][ $lc ], $cand[ $h ]['rt'][ $lc ] );
 							++$skipLeased;
 						}
 					}
@@ -316,6 +494,9 @@ final class WorkPackages {
 			$remaining = QueueWorker::countPendingPosts( true );
 			if ( empty( $cand ) ) {
 				$out = array( 'ok' => true, 'items' => array(), 'remaining_posts' => $remaining );
+				if ( $more ) {
+					$out['more'] = true;
+				}
 				if ( $autofilled > 0 ) {
 					$out['autofilled'] = $autofilled;
 				}
@@ -331,9 +512,16 @@ final class WorkPackages {
 			}
 
 			$pkgLangs = array();
+			$pkgPosts = array();
 			foreach ( $cand as $c ) {
 				foreach ( array_keys( $c['l'] ) as $lc ) {
 					$pkgLangs[ $lc ] = true;
+				}
+				foreach ( array_keys( $c['p'] ) as $ppid ) {
+					$ppid = (int) $ppid;
+					if ( isset( $postMeta[ $ppid ] ) ) {
+						$pkgPosts[ $ppid ] = $postMeta[ $ppid ];
+					}
 				}
 			}
 			$pkgLangs = array_values( array_intersect( $langs, array_keys( $pkgLangs ) ) );
@@ -347,20 +535,32 @@ final class WorkPackages {
 				'purge_at' => $now + self::RECORD_TTL,
 				'langs'    => $pkgLangs,
 				'items'    => array(),
-				'posts'    => $postMeta,
+				'posts'    => $pkgPosts,
 			);
 			$items   = array();
 			$sources = array();
 			foreach ( $cand as $h => $c ) {
-				$sid  = $ids[ $h ];
-				$l    = array_values( array_intersect( $pkgLangs, array_keys( $c['l'] ) ) );
-				$rec['items'][ $sid ] = array(
+				$sid     = $ids[ $h ];
+				$l       = array_values( array_intersect( $pkgLangs, array_keys( $c['l'] ) ) );
+				$recItem = array(
 					'h' => (string) $h,
 					'c' => $c['c'],
 					's' => $c['s'],
 					'l' => $l,
 					'p' => array_map( 'intval', array_keys( $c['p'] ) ),
 				);
+				if ( ! empty( $c['rt'] ) ) {
+					$itemRt = array();
+					foreach ( $l as $lc ) {
+						if ( ! empty( $c['rt'][ $lc ] ) ) {
+							$itemRt[ $lc ] = (string) $c['rt'][ $lc ];
+						}
+					}
+					if ( ! empty( $itemRt ) ) {
+						$recItem['rt'] = $itemRt;
+					}
+				}
+				$rec['items'][ $sid ] = $recItem;
 				$item = array( 'id' => $sid, 's' => $c['s'] );
 				if ( 'body' !== $c['c'] ) {
 					$item['c'] = $c['c'];
@@ -376,7 +576,7 @@ final class WorkPackages {
 			}
 			self::saveRecord( $rec );
 		} finally {
-			if ( $locked ) {
+			if ( 'acquired' === $lockState ) {
 				self::unlock();
 			}
 		}
@@ -422,78 +622,125 @@ final class WorkPackages {
 				'body'   => array( 'ok' => false, 'error' => 'Expected {"pkg":"<id>","t":{"<id>":{"<lang>":"<translation>"}}}.' ),
 			);
 		}
-		$rec = self::loadRecord( $pkg );
-		if ( null === $rec ) {
-			return array(
-				'status' => 404,
-				'body'   => array( 'ok' => false, 'error' => 'unknown_or_expired_pkg', 'hint' => 'Claim a new package via GET /work.' ),
-			);
-		}
 
+		// Acquire lease lock BEFORE loading/updating the lease record so two concurrent duplicate submits for the
+		// same `pkg` cannot both pass validation and double-write DB / double-purge cache.
 		$entries  = array();
 		$rejected = array();
-		$accepted = array();
-		foreach ( $t as $sidRaw => $langMap ) {
-			$sid  = strtolower( trim( (string) $sidRaw ) );
-			$item = $rec['items'][ $sid ] ?? null;
-			if ( ! is_array( $item ) ) {
-				$rejected[ (string) $sidRaw ] = 'unknown_id';
-				continue;
+		$postMeta = array();
+		$left     = 0;
+
+		$lockState = self::lock();
+		if ( 'busy' === $lockState ) {
+			return array( 'status' => 503, 'body' => self::busyBody() );
+		}
+		try {
+			$rec = self::loadRecord( $pkg );
+			if ( null === $rec ) {
+				return array(
+					'status' => 404,
+					'body'   => array( 'ok' => false, 'error' => 'unknown_or_expired_pkg', 'hint' => 'Claim a new package via GET /work.' ),
+				);
 			}
-			if ( ! is_array( $langMap ) ) {
-				$rejected[ $sid ] = 'expected_object_lang_to_text';
-				continue;
-			}
-			foreach ( $langMap as $lcRaw => $text ) {
-				$lc = sanitize_key( (string) $lcRaw );
-				if ( ! in_array( $lc, (array) $item['l'], true ) ) {
-					$rejected[ $sid ][ (string) $lcRaw ] = 'lang_not_requested';
+			$postMeta = (array) ( $rec['posts'] ?? array() );
+			$accepted = array();
+			foreach ( $t as $sidRaw => $langMap ) {
+				$sid  = strtolower( trim( (string) $sidRaw ) );
+				$item = $rec['items'][ $sid ] ?? null;
+				if ( ! is_array( $item ) ) {
+					$rejected[ (string) $sidRaw ] = 'unknown_id';
 					continue;
 				}
-				$reason = self::rejectReason( (string) $item['s'], $text, (string) $item['c'] );
-				if ( '' !== $reason ) {
-					$rejected[ $sid ][ $lc ] = $reason;
+				if ( ! is_array( $langMap ) ) {
+					$rejected[ $sid ] = 'expected_object_lang_to_text';
 					continue;
 				}
-				$entries[]               = self::entry( (string) $item['h'], $item, $lc, trim( (string) $text ), 2 );
-				$accepted[ $sid ][ $lc ] = true;
+				foreach ( $langMap as $lcRaw => $text ) {
+					$lc = sanitize_key( (string) $lcRaw );
+					if ( ! in_array( $lc, (array) $item['l'], true ) ) {
+						$rejected[ $sid ][ (string) $lcRaw ] = 'lang_not_requested';
+						continue;
+					}
+					$reason = self::rejectReason( (string) $item['s'], $text, (string) $item['c'] );
+					if ( '' !== $reason ) {
+						$rejected[ $sid ][ $lc ] = $reason;
+						continue;
+					}
+					$rtMode                  = (string) ( $item['rt'][ $lc ] ?? '' );
+					$entryForce              = ( 'retranslate' === $rtMode ) ? false : true;
+					$entries[]               = self::entry( (string) $item['h'], $item, $lc, trim( (string) $text ), 2, $entryForce );
+					$accepted[ $sid ][ $lc ] = true;
+				}
+			}
+
+			// Claim/release accepted (id, lang) pairs atomically under the lock; rejected ones stay leased for retry.
+			if ( ! empty( $accepted ) ) {
+				foreach ( $accepted as $sid => $lcs ) {
+					if ( ! isset( $rec['items'][ $sid ] ) ) {
+						continue;
+					}
+					$rec['items'][ $sid ]['l'] = array_values( array_diff( (array) $rec['items'][ $sid ]['l'], array_keys( $lcs ) ) );
+					if ( ! empty( $rec['items'][ $sid ]['rt'] ) && is_array( $rec['items'][ $sid ]['rt'] ) ) {
+						foreach ( array_keys( $lcs ) as $alc ) {
+							unset( $rec['items'][ $sid ]['rt'][ $alc ] );
+						}
+					}
+					if ( empty( $rec['items'][ $sid ]['l'] ) ) {
+						unset( $rec['items'][ $sid ] );
+					}
+				}
+			}
+			$left = count( $rec['items'] );
+			if ( ! empty( $accepted ) ) {
+				if ( 0 === $left ) {
+					self::deleteRecord( $pkg );
+				} else {
+					self::saveRecord( $rec );
+				}
+			}
+
+			// Track any (post_id, lang) still pending inside this package or another active lease so retranslate rows
+			// are only marked `done` once every leased retranslate item has been accepted.
+			$hasRetranslatePost = false;
+			foreach ( $postMeta as $pm ) {
+				if ( ! empty( $pm['rt'] ) ) {
+					$hasRetranslatePost = true;
+					break;
+				}
+			}
+			if ( $hasRetranslatePost ) {
+				foreach ( (array) $rec['items'] as $remItem ) {
+					foreach ( (array) ( $remItem['p'] ?? array() ) as $rpid ) {
+						$rpid = (int) $rpid;
+						foreach ( (array) ( $remItem['l'] ?? array() ) as $rlc ) {
+							if ( isset( $postMeta[ $rpid ]['rt'][ (string) $rlc ] ) ) {
+								$postMeta[ $rpid ]['rt_blocked'][ (string) $rlc ] = true;
+							}
+						}
+					}
+				}
+				$otherActive = self::activeLeasedPostLangs( $pkg );
+				foreach ( $otherActive as $opid => $olcs ) {
+					foreach ( array_keys( $olcs ) as $olc ) {
+						if ( isset( $postMeta[ $opid ]['rt'][ (string) $olc ] ) ) {
+							$postMeta[ $opid ]['rt_blocked'][ (string) $olc ] = true;
+						}
+					}
+				}
+			}
+		} finally {
+			if ( 'acquired' === $lockState ) {
+				self::unlock();
 			}
 		}
 
 		$res = empty( $entries )
 			? array( 'saved' => 0, 'coverage' => array(), 'completed' => array(), 'purged_urls' => array() )
-			: self::commit( $entries, (array) ( $rec['posts'] ?? array() ), true );
+			: self::commit( $entries, $postMeta, true, true );
 
-		// Release accepted (id, lang) pairs; rejected ones stay leased in this package for a cheap retry.
-		$left   = 0;
-		$locked = self::lock();
-		try {
-			$fresh = self::loadRecord( $pkg );
-			if ( null !== $fresh ) {
-				foreach ( $accepted as $sid => $lcs ) {
-					if ( ! isset( $fresh['items'][ $sid ] ) ) {
-						continue;
-					}
-					$fresh['items'][ $sid ]['l'] = array_values( array_diff( (array) $fresh['items'][ $sid ]['l'], array_keys( $lcs ) ) );
-					if ( empty( $fresh['items'][ $sid ]['l'] ) ) {
-						unset( $fresh['items'][ $sid ] );
-					}
-				}
-				$left = count( $fresh['items'] );
-				if ( 0 === $left ) {
-					self::deleteRecord( $pkg );
-				} else {
-					self::saveRecord( $fresh );
-				}
-			}
-		} finally {
-			if ( $locked ) {
-				self::unlock();
-			}
-		}
-
+		$ok   = ! empty( $entries ) || empty( $rejected );
 		$body = array(
-			'ok'       => ! empty( $entries ) || empty( $rejected ),
+			'ok'       => $ok,
 			'pkg'      => $pkg,
 			'accepted' => count( $entries ),
 			'saved'    => (int) $res['saved'],
@@ -514,7 +761,7 @@ final class WorkPackages {
 		if ( self::bool( $data['urls'] ?? 0, false ) ) {
 			$body['purged_urls'] = $res['purged_urls'];
 		}
-		return array( 'status' => 200, 'body' => $body );
+		return array( 'status' => $ok ? 200 : 422, 'body' => $body );
 	}
 
 	/**
@@ -678,13 +925,14 @@ final class WorkPackages {
 			}
 		}
 
-		$postMeta = array( $resId => array( 'sch' => ( $resId > 0 && function_exists( 'get_post_status' ) && 'future' === get_post_status( $resId ) ) ) );
+		$postMeta = array( $resId => array( 'sch' => ( $resId > 0 && 'future' === self::livePostStatus( $resId ) ) ) );
 		$res      = empty( $entries )
 			? array( 'saved' => 0, 'coverage' => array(), 'completed' => array(), 'purged_urls' => array() )
 			: self::commit( $entries, $postMeta, true, $force );
 
+		$ok   = ! empty( $entries ) || empty( $rejected );
 		$body = array(
-			'ok'       => ! empty( $entries ) || empty( $rejected ),
+			'ok'       => $ok,
 			'format'   => 'compact',
 			'post_id'  => $resId,
 			'accepted' => count( $entries ),
@@ -692,6 +940,9 @@ final class WorkPackages {
 		);
 		if ( ! empty( $rejected ) ) {
 			$body['rejected'] = $rejected;
+			if ( empty( $entries ) ) {
+				$body['error'] = 'all_rejected';
+			}
 		}
 		$body['coverage']  = $res['coverage'][ $resId ] ?? array();
 		$body['completed'] = $res['completed'][ $resId ] ?? array();
@@ -699,7 +950,7 @@ final class WorkPackages {
 		if ( self::bool( $data['urls'] ?? 0, false ) ) {
 			$body['purged_urls'] = $res['purged_urls'];
 		}
-		return array( 'status' => ! empty( $entries ) || empty( $rejected ) ? 200 : 422, 'body' => $body );
+		return array( 'status' => $ok ? 200 : 422, 'body' => $body );
 	}
 
 	/**
@@ -721,7 +972,11 @@ final class WorkPackages {
 					break;
 				}
 			}
-			$groups[ $e['lang'] ][ $pid0 ][] = array(
+			$entryForce = array_key_exists( 'force', $e ) && null !== $e['force']
+				? (bool) $e['force']
+				: $forceOverwriteLocked;
+			$forceKey   = $entryForce ? 1 : 0;
+			$groups[ $e['lang'] ][ $pid0 ][ $forceKey ][] = array(
 				'seg_hash'   => $e['h'],
 				'ctx'        => $e['c'],
 				'source'     => $e['s'],
@@ -729,15 +984,18 @@ final class WorkPackages {
 				'status'     => (int) $e['status'],
 			);
 		}
-		$saved       = 0;
-		$touched     = array();
-		$defaultStat = $forceOverwriteLocked ? 2 : 1;
+		$saved   = 0;
+		$touched = array();
 		foreach ( $groups as $lc => $byPost ) {
-			foreach ( $byPost as $pid0 => $items ) {
-				$r      = BundleStore::saveSegments( (string) $lc, $items, (int) $pid0, $defaultStat, $forceOverwriteLocked, false );
-				$saved += (int) ( $r['saved'] ?? 0 );
-				if ( (int) ( $r['saved'] ?? 0 ) > 0 ) {
-					$touched[ (string) $lc ] = true;
+			foreach ( $byPost as $pid0 => $byForce ) {
+				foreach ( $byForce as $forceKey => $items ) {
+					$useForce    = ( 1 === (int) $forceKey );
+					$defaultStat = $useForce ? 2 : 1;
+					$r           = BundleStore::saveSegments( (string) $lc, $items, (int) $pid0, $defaultStat, $useForce, false );
+					$saved      += (int) ( $r['saved'] ?? 0 );
+					if ( (int) ( $r['saved'] ?? 0 ) > 0 ) {
+						$touched[ (string) $lc ] = true;
+					}
 				}
 			}
 		}
@@ -745,8 +1003,9 @@ final class WorkPackages {
 			BundleStore::compileSnapshot( (string) $lc, 0 );
 		}
 
-		$postLangs = array();
-		$hasJs     = false;
+		$postLangs      = array();
+		$postLangHashes = array();
+		$hasJs          = false;
 		foreach ( $entries as $e ) {
 			if ( ! isset( $touched[ $e['lang'] ] ) ) {
 				continue;
@@ -755,7 +1014,9 @@ final class WorkPackages {
 				$hasJs = true;
 			}
 			foreach ( (array) $e['p'] as $p ) {
-				$postLangs[ (int) $p ][ $e['lang'] ] = true;
+				$ppid                                          = (int) $p;
+				$postLangs[ $ppid ][ $e['lang'] ]              = true;
+				$postLangHashes[ $ppid ][ $e['lang'] ][]       = (string) $e['h'];
 			}
 		}
 
@@ -771,10 +1032,14 @@ final class WorkPackages {
 				}
 				continue;
 			}
-			$sched      = isset( $postMeta[ $pid ]['sch'] )
-				? (bool) $postMeta[ $pid ]['sch']
-				: ( function_exists( 'get_post_status' ) && 'future' === get_post_status( $pid ) );
-			$partialIdx = DomExtractor::isPartialIndexSource( DomExtractor::loadSegIndexSource( $pid ) );
+			// Always check real-time post status: if a `future` post published while a `/work` package was in flight,
+			// it is no longer scheduled and MUST NOT write coverage.php or mark the published queue row done from a partial index.
+			$liveStatus      = self::livePostStatus( $pid );
+			$wasSched        = ! empty( $postMeta[ $pid ]['sch'] );
+			$sched           = ( '' !== $liveStatus ) ? ( 'future' === $liveStatus ) : $wasSched;
+			$idxSource       = DomExtractor::loadSegIndexSource( $pid );
+			$partialIdx      = DomExtractor::isPartialIndexSource( $idxSource );
+			$baselineChecked = false;
 			foreach ( array_keys( $lcSet ) as $lc ) {
 				$cov = DomExtractor::coverageFromIndex( $pid, (string) $lc );
 				if ( null === $cov ) {
@@ -782,12 +1047,42 @@ final class WorkPackages {
 				}
 				if ( ! $sched && ! $partialIdx ) {
 					BundleStore::updateCoverage( (string) $lc, $pid, (float) $cov['pct'] );
+					if ( ! $baselineChecked && (int) $cov['total'] > 0 && function_exists( 'update_post_meta' ) && function_exists( 'get_post_meta' ) ) {
+						$baselineChecked = true;
+						if ( (int) get_post_meta( $pid, '_evot_last_total_segments', true ) <= 0 ) {
+							update_post_meta( $pid, '_evot_last_total_segments', (int) $cov['total'] );
+						}
+					}
 				}
 				if ( $sched || ! $partialIdx ) {
 					$coverage[ $pid ][ $lc ] = (float) $cov['pct'];
+					$rtMode                  = (string) ( $postMeta[ $pid ]['rt'][ $lc ] ?? '' );
+					$rtDoneMap               = array();
+					if ( 'retranslate_all' === $rtMode && ! empty( $postLangHashes[ $pid ][ $lc ] ) ) {
+						$rtVer     = (string) ( $postMeta[ $pid ]['rt_ver'] ?? '' );
+						$rtDoneMap = self::recordRetranslateDone( $pid, (string) $lc, $rtVer, $postLangHashes[ $pid ][ $lc ] );
+					}
 					if ( $cov['total'] > 0 && 0 === (int) $cov['dirty'] ) {
-						QueueWorker::markPostLangDone( $pid, (string) $lc );
-						$completed[ $pid ][] = (string) $lc;
+						if ( '' !== $rtMode ) {
+							$rtBlocked = ! empty( $postMeta[ $pid ]['rt_blocked'][ $lc ] );
+							$rtPartial = ! empty( $postMeta[ $pid ]['rt_partial'][ $lc ] );
+							if ( 'retranslate_all' === $rtMode && $rtPartial && ! $rtBlocked && ! empty( $rtDoneMap ) ) {
+								$idxHashes = array_keys( DomExtractor::loadSegIndex( $pid ) );
+								if ( ! empty( $idxHashes ) && empty( array_diff( $idxHashes, array_keys( $rtDoneMap ) ) ) ) {
+									$rtPartial = false;
+								}
+							}
+							if ( ! $rtBlocked && ! $rtPartial ) {
+								QueueWorker::markPostLangDone( $pid, (string) $lc, true );
+								if ( 'retranslate_all' === $rtMode ) {
+									self::clearRetranslateProgress( $pid, (string) $lc );
+								}
+								$completed[ $pid ][] = (string) $lc;
+							}
+						} else {
+							QueueWorker::markPostLangDone( $pid, (string) $lc );
+							$completed[ $pid ][] = (string) $lc;
+						}
 					}
 				}
 			}
@@ -904,7 +1199,7 @@ final class WorkPackages {
 	 */
 	private static function scanPost( int $pid, array $w ): array {
 		$isSched = ( 'scheduled_prefetch' === (string) ( $w['reason'] ?? '' ) )
-			|| ( function_exists( 'get_post_status' ) && 'future' === get_post_status( $pid ) );
+			|| ( 'future' === self::livePostStatus( $pid ) );
 		$langs   = (array) $w['langs'];
 
 		if ( empty( $w['explicit'] ) && ! $isSched && '' !== (string) ( $w['updated'] ?? '' ) && function_exists( 'get_post_meta' ) ) {
@@ -913,11 +1208,13 @@ final class WorkPackages {
 			if ( '' !== $at && strcmp( $at, (string) $w['updated'] ) > 0 && ! DomExtractor::isPartialIndexSource( $idxSrc ) ) {
 				$d = DomExtractor::dirtyFromIndex( $pid, $langs );
 				if ( null !== $d && $d['total'] > 0 ) {
+					$segs  = DomExtractor::loadSegIndex( $pid );
+					$dirty = self::expandRetranslateDirty( $pid, $segs, (array) $d['dirty'], $w );
 					return array(
 						'ok'        => true,
 						'total'     => (int) $d['total'],
-						'dirty'     => $d['dirty'],
-						'segs'      => DomExtractor::loadSegIndex( $pid ),
+						'dirty'     => $dirty,
+						'segs'      => $segs,
 						'scheduled' => false,
 						'source'    => 'index',
 					);
@@ -958,6 +1255,7 @@ final class WorkPackages {
 		foreach ( $langs as $lc ) {
 			$dirty[ $lc ] = (array) ( $b['lang_status'][ $lc ]['dirty_hashes'] ?? array() );
 		}
+		$dirty = self::expandRetranslateDirty( $pid, $segs, $dirty, $w );
 		return array(
 			'ok'        => true,
 			'total'     => (int) ( $b['segment_count'] ?? count( $segs ) ),
@@ -969,12 +1267,60 @@ final class WorkPackages {
 	}
 
 	/**
+	 * For languages queued with `retranslate` / `retranslate_all`, expand dirty hashes to include non-locked (`status < 2`)
+	 * or remaining `retranslate_all` segments (excluding hashes already submitted under the same queue version).
+	 *
+	 * @param int                             $pid   Post ID.
+	 * @param array<string,array<int,mixed>>  $segs  Page segment index `[hash => [ctx, source]]`.
+	 * @param array<string,array<int,string>> $dirty Default missing-only dirty hashes per lang.
+	 * @param array<string,mixed>             $w     Work row.
+	 * @return array<string,array<int,string>>
+	 */
+	private static function expandRetranslateDirty( int $pid, array $segs, array $dirty, array $w ): array {
+		if ( empty( $segs ) ) {
+			return $dirty;
+		}
+		$allHashes = array_keys( $segs );
+		$ver       = (string) ( $w['updated'] ?? '' );
+		foreach ( (array) ( $w['langs'] ?? array() ) as $lc ) {
+			$lc       = (string) $lc;
+			$lcReason = self::langReason( $w, $lc );
+			if ( 'retranslate_all' === $lcReason ) {
+				$doneMap = self::loadRetranslateDone( $pid, $lc, $ver );
+				if ( ! empty( $doneMap ) ) {
+					$rem = array();
+					foreach ( $allHashes as $h ) {
+						if ( ! isset( $doneMap[ $h ] ) ) {
+							$rem[] = (string) $h;
+						}
+					}
+					$dirty[ $lc ] = $rem;
+				} else {
+					$dirty[ $lc ] = $allHashes;
+				}
+			} elseif ( 'retranslate' === $lcReason ) {
+				$details   = BundleStore::getSegmentsDetail( $lc, $allHashes );
+				$nonLocked = array();
+				foreach ( $allHashes as $h ) {
+					if ( isset( $details[ $h ] ) && (int) ( $details[ $h ]['status'] ?? 0 ) >= 2 ) {
+						continue;
+					}
+					$nonLocked[] = (string) $h;
+				}
+				$dirty[ $lc ] = $nonLocked;
+			}
+		}
+		return $dirty;
+	}
+
+	/**
 	 * Build a normalized entry for `commit()`.
 	 *
-	 * @param array<string,mixed> $item Item with `c`, `s`, `p`.
+	 * @param array<string,mixed> $item  Item with `c`, `s`, `p`.
+	 * @param bool|null           $force Optional per-entry `forceOverwriteLocked` override.
 	 * @return array<string,mixed>
 	 */
-	private static function entry( string $hash, array $item, string $lang, string $text, int $status ): array {
+	private static function entry( string $hash, array $item, string $lang, string $text, int $status, ?bool $force = null ): array {
 		$p = $item['p'] ?? array();
 		// Candidate arrays use `[pid => true]`; records use a list of ints.
 		$list = array();
@@ -989,6 +1335,7 @@ final class WorkPackages {
 			't'      => $text,
 			'p'      => array_values( array_unique( $list ) ),
 			'status' => $status,
+			'force'  => $force,
 		);
 	}
 
@@ -1016,22 +1363,26 @@ final class WorkPackages {
 	}
 
 	/**
-	 * `[hash => [lang => true]]` pairs currently leased by unexpired packages (also garbage-collects dead records).
+	 * `[hash => [lang => true]]` pairs currently leased by unexpired packages.
+	 * Garbage-collects dead records ONLY when `$gc` is true (must be called under the lease lock).
 	 *
+	 * @param bool $gc Whether to delete expired lease options & rewrite `evot_work_leases` index.
 	 * @return array<string,array<string,bool>>
 	 */
-	private static function activeLeasedPairs(): array {
-		$now    = time();
-		$pairs  = array();
-		$index  = self::loadIndex();
-		$dirty  = false;
+	private static function activeLeasedPairs( bool $gc = false ): array {
+		$now   = time();
+		$pairs = array();
+		$index = self::loadIndex();
+		$dirty = false;
 		foreach ( $index as $pkg => $meta ) {
 			if ( (int) ( $meta['purge_at'] ?? 0 ) < $now ) {
-				if ( function_exists( 'delete_option' ) ) {
-					delete_option( self::LEASE_PREFIX . $pkg );
+				if ( $gc ) {
+					if ( function_exists( 'delete_option' ) ) {
+						delete_option( self::LEASE_PREFIX . $pkg );
+					}
+					unset( $index[ $pkg ] );
+					$dirty = true;
 				}
-				unset( $index[ $pkg ] );
-				$dirty = true;
 				continue;
 			}
 			if ( (int) ( $meta['exp'] ?? 0 ) <= $now ) {
@@ -1050,10 +1401,43 @@ final class WorkPackages {
 				}
 			}
 		}
-		if ( $dirty ) {
+		if ( $gc && $dirty ) {
 			update_option( self::INDEX_OPT, $index, false );
 		}
 		return $pairs;
+	}
+
+	/**
+	 * `[post_id => [lang => true]]` pairs held by OTHER active leases (excluding `$excludePkg`).
+	 * Must be called under the lease lock.
+	 *
+	 * @return array<int,array<string,bool>>
+	 */
+	private static function activeLeasedPostLangs( string $excludePkg ): array {
+		$now   = time();
+		$out   = array();
+		$index = self::loadIndex();
+		foreach ( $index as $pkg => $meta ) {
+			if ( $pkg === $excludePkg || (int) ( $meta['exp'] ?? 0 ) <= $now ) {
+				continue;
+			}
+			if ( function_exists( 'wp_cache_delete' ) ) {
+				wp_cache_delete( self::LEASE_PREFIX . $pkg, 'options' );
+			}
+			$rec = get_option( self::LEASE_PREFIX . $pkg, null );
+			if ( ! is_array( $rec ) ) {
+				continue;
+			}
+			foreach ( (array) ( $rec['items'] ?? array() ) as $it ) {
+				foreach ( (array) ( $it['p'] ?? array() ) as $pid ) {
+					$pid = (int) $pid;
+					foreach ( (array) ( $it['l'] ?? array() ) as $lc ) {
+						$out[ $pid ][ (string) $lc ] = true;
+					}
+				}
+			}
+		}
+		return $out;
 	}
 
 	/**
@@ -1133,15 +1517,28 @@ final class WorkPackages {
 	}
 
 	/**
-	 * Short MySQL named lock around lease bookkeeping (best-effort; falls through when unavailable).
+	 * Short MySQL named lock around lease bookkeeping.
+	 *
+	 * @return string `'acquired'` (caller must call `unlock()`), `'busy'` (lock contention/error on real DB or lock-aware mock),
+	 *                or `'skipped'` (standalone test shim without GET_LOCK support).
 	 */
-	private static function lock(): bool {
+	private static function lock(): string {
 		global $wpdb;
 		if ( ! is_object( $wpdb ) || ! method_exists( $wpdb, 'get_var' ) || ! method_exists( $wpdb, 'prepare' ) ) {
-			return false;
+			return 'skipped';
 		}
 		$res = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, %d)', self::lockName(), 5 ) );
-		return '1' === (string) $res;
+		if ( '1' === (string) $res ) {
+			return 'acquired';
+		}
+		$isRealDb = ( class_exists( '\\wpdb', false ) && $wpdb instanceof \wpdb )
+			|| ! empty( $wpdb->ready )
+			|| ! empty( $wpdb->dbh )
+			|| ! empty( $wpdb->supports_get_lock );
+		if ( '0' === $res || false === $res || ( $isRealDb && ( 0 === $res || null === $res ) ) ) {
+			return 'busy';
+		}
+		return 'skipped';
 	}
 
 	private static function unlock(): void {
@@ -1151,9 +1548,171 @@ final class WorkPackages {
 		}
 	}
 
+	/**
+	 * DB-scoped lock name (`<= 64` chars for MySQL 5.7+) so multi-site hosts on shared MySQL never collide.
+	 */
 	private static function lockName(): string {
 		global $wpdb;
-		return ( is_object( $wpdb ) && isset( $wpdb->prefix ) ? (string) $wpdb->prefix : 'wp_' ) . 'evot_work_lease';
+		$db = '';
+		if ( is_object( $wpdb ) && isset( $wpdb->dbname ) && '' !== (string) $wpdb->dbname ) {
+			$db = (string) $wpdb->dbname;
+		} elseif ( defined( 'DB_NAME' ) && '' !== (string) DB_NAME ) {
+			$db = (string) DB_NAME;
+		}
+		$prefix = ( is_object( $wpdb ) && isset( $wpdb->prefix ) ) ? (string) $wpdb->prefix : 'wp_';
+		return 'evot_wl_' . substr( sha1( $db . '|' . $prefix ), 0, 24 );
+	}
+
+	/**
+	 * Retryable busy response body returned when MySQL `GET_LOCK` cannot be acquired.
+	 *
+	 * @return array<string,mixed>
+	 */
+	private static function busyBody(): array {
+		return array(
+			'ok'          => false,
+			'code'        => 'evot_work_busy',
+			'error'       => 'work_lock_busy',
+			'retry_after' => 2,
+			'hint'        => 'Another /work request holds the lease lock; retry shortly.',
+		);
+	}
+
+	/**
+	 * Resolve real-time post status (checks live `get_post()` object first, then `get_post_status()`).
+	 */
+	private static function livePostStatus( int $pid ): string {
+		if ( $pid <= 0 ) {
+			return '';
+		}
+		if ( function_exists( 'get_post' ) ) {
+			$post = get_post( $pid );
+			if ( is_object( $post ) && isset( $post->post_status ) && '' !== (string) $post->post_status ) {
+				return (string) $post->post_status;
+			}
+		}
+		if ( function_exists( 'get_post_status' ) ) {
+			$st = get_post_status( $pid );
+			if ( is_string( $st ) && '' !== $st ) {
+				return $st;
+			}
+		}
+		return '';
+	}
+
+	/**
+	 * Resolve per-language queue reason for a work row (`reasons_by_lang[lang]` -> fallback `reason`).
+	 *
+	 * @param array<string,mixed> $w Work row.
+	 */
+	private static function langReason( array $w, string $lc ): string {
+		if ( isset( $w['reasons_by_lang'][ $lc ] ) && '' !== (string) $w['reasons_by_lang'][ $lc ] ) {
+			return (string) $w['reasons_by_lang'][ $lc ];
+		}
+		return (string) ( $w['reason'] ?? '' );
+	}
+
+	private static function isRetranslateReason( string $reason ): bool {
+		return 'retranslate' === $reason || 'retranslate_all' === $reason;
+	}
+
+	/**
+	 * Load active (`pending`/`failed`/`processing`) queue reasons keyed by `[post_id][lang]`.
+	 *
+	 * @param array<int,int>    $postIds Post IDs.
+	 * @param array<int,string> $langs   Target language codes.
+	 * @return array<int,array<string,string>>
+	 */
+	private static function loadActiveQueueReasons( array $postIds, array $langs ): array {
+		global $wpdb;
+		if ( empty( $postIds ) || empty( $langs ) || ! is_object( $wpdb ) || ! method_exists( $wpdb, 'get_results' ) || ! method_exists( $wpdb, 'prepare' ) ) {
+			return array();
+		}
+		$pids   = array_values( array_unique( array_filter( array_map( 'intval', $postIds ) ) ) );
+		$lclean = array_values( array_unique( array_filter( array_map( 'sanitize_key', $langs ) ) ) );
+		if ( empty( $pids ) || empty( $lclean ) ) {
+			return array();
+		}
+		$qTbl = $wpdb->prefix . 'evot_queue';
+		$pPh  = implode( ',', array_fill( 0, count( $pids ), '%d' ) );
+		$lPh  = implode( ',', array_fill( 0, count( $lclean ), '%s' ) );
+		$sql  = "SELECT post_id, lang, reason FROM {$qTbl} WHERE post_id IN ({$pPh}) AND lang IN ({$lPh}) AND status IN ('pending','failed','processing')";
+		$rows = $wpdb->get_results( $wpdb->prepare( $sql, array_merge( $pids, $lclean ) ), ARRAY_A );
+		$map  = array();
+		foreach ( (array) $rows as $r ) {
+			$rpid  = (int) ( $r['post_id'] ?? 0 );
+			$rlang = sanitize_key( (string) ( $r['lang'] ?? '' ) );
+			$rreas = (string) ( $r['reason'] ?? '' );
+			if ( $rpid > 0 && '' !== $rlang ) {
+				$map[ $rpid ][ $rlang ] = $rreas;
+			}
+		}
+		return $map;
+	}
+
+	/**
+	 * Load already-submitted `retranslate_all` segment hashes for `(post_id, lang)` matching queue version `$ver`.
+	 *
+	 * @return array<string,int>
+	 */
+	private static function loadRetranslateDone( int $pid, string $lang, string $ver ): array {
+		if ( $pid <= 0 || ! function_exists( 'get_post_meta' ) ) {
+			return array();
+		}
+		$all = get_post_meta( $pid, self::RT_PROGRESS_META, true );
+		if ( ! is_array( $all ) || ! isset( $all[ $lang ] ) || ! is_array( $all[ $lang ] ) ) {
+			return array();
+		}
+		if ( (string) ( $all[ $lang ]['ver'] ?? '' ) !== $ver ) {
+			return array();
+		}
+		return isset( $all[ $lang ]['done'] ) && is_array( $all[ $lang ]['done'] ) ? $all[ $lang ]['done'] : array();
+	}
+
+	/**
+	 * Record newly submitted `retranslate_all` segment hashes for `(post_id, lang)` under queue version `$ver`.
+	 *
+	 * @param array<int,string> $hashes Submitted SHA-1 hashes.
+	 * @return array<string,int> Cumulative done map `[hash => 1]`.
+	 */
+	private static function recordRetranslateDone( int $pid, string $lang, string $ver, array $hashes ): array {
+		if ( $pid <= 0 || empty( $hashes ) || ! function_exists( 'get_post_meta' ) || ! function_exists( 'update_post_meta' ) ) {
+			return array();
+		}
+		$all = get_post_meta( $pid, self::RT_PROGRESS_META, true );
+		if ( ! is_array( $all ) ) {
+			$all = array();
+		}
+		if ( ! isset( $all[ $lang ] ) || ! is_array( $all[ $lang ] ) || (string) ( $all[ $lang ]['ver'] ?? '' ) !== $ver ) {
+			$all[ $lang ] = array( 'ver' => $ver, 'done' => array() );
+		}
+		foreach ( $hashes as $h ) {
+			$h = (string) $h;
+			if ( '' !== $h ) {
+				$all[ $lang ]['done'][ $h ] = 1;
+			}
+		}
+		update_post_meta( $pid, self::RT_PROGRESS_META, $all );
+		return $all[ $lang ]['done'];
+	}
+
+	/**
+	 * Clear `_evot_rt_progress` for `(post_id, lang)` once a `retranslate_all` job finishes.
+	 */
+	private static function clearRetranslateProgress( int $pid, string $lang ): void {
+		if ( $pid <= 0 || ! function_exists( 'get_post_meta' ) ) {
+			return;
+		}
+		$all = get_post_meta( $pid, self::RT_PROGRESS_META, true );
+		if ( ! is_array( $all ) || ! isset( $all[ $lang ] ) ) {
+			return;
+		}
+		unset( $all[ $lang ] );
+		if ( empty( $all ) && function_exists( 'delete_post_meta' ) ) {
+			delete_post_meta( $pid, self::RT_PROGRESS_META );
+		} elseif ( function_exists( 'update_post_meta' ) ) {
+			update_post_meta( $pid, self::RT_PROGRESS_META, $all );
+		}
 	}
 
 	/**
@@ -1182,7 +1741,7 @@ final class WorkPackages {
 	 * @param mixed $val Raw value.
 	 */
 	private static function bool( $val, bool $default ): bool {
-		if ( null === $val ) {
+		if ( null === $val || ! is_scalar( $val ) ) {
 			return $default;
 		}
 		if ( is_bool( $val ) ) {

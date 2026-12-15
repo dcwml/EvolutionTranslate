@@ -600,7 +600,7 @@
     if (btnRunQ) {
       btnRunQ.addEventListener('click', function () {
         btnRunQ.disabled = true;
-        api('/queue/run', 'POST', { limit: 3 }).then(function (res) {
+        api('/queue/run', 'POST', {}).then(function (res) {
           btnRunQ.disabled = false;
           var badge = document.getElementById('evotQueueBadge');
           if (badge && res && typeof res.remaining_jobs === 'number') {
@@ -857,7 +857,7 @@
         }
         function step() {
           if (!loopRunning) return;
-          api('/queue/run', 'POST', { limit: 1 }).then(function (res) {
+          api('/queue/run', 'POST', {}).then(function (res) {
             if (!res || !res.ok) {
               if (res && res.locked && lockRetries < 5 && loopRunning) {
                 lockRetries += 1;

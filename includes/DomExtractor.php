@@ -616,7 +616,7 @@ final class DomExtractor {
 			? ! empty( $options['store_index'] )
 			: in_array( $fetchSource, array( 'loopback', 'public' ), true );
 		if ( $storeIndex && $effectiveFetchOk && $post_id > 0 ) {
-			self::storeSegIndex( $post_id, $segments, $fetchSource );
+			self::storeSegIndex( $post_id, $segments, $fetchSource, $updateBaseline );
 		}
 
 		$langStatus = array();
@@ -744,13 +744,16 @@ final class DomExtractor {
 
 	/**
 	 * Persist `_evot_seg_index` (+ `_evot_seg_index_at` freshness stamp and `_evot_seg_index_source`) only when changed.
+	 * Also persists `_evot_last_total_segments` baseline for verified full-page (`loopback` / `public`) renders so
+	 * Mode A `/work` + `/work/submit` pages always gain suspicious-drop protection.
 	 *
-	 * @param int                               $post_id  Post ID (> 0).
-	 * @param array<string,array<string,mixed>> $segments Extracted segments.
-	 * @param string                            $source   Fetch source (`loopback`, `public`, `raw_html`, `local_scheduled`, etc.).
+	 * @param int                               $post_id        Post ID (> 0).
+	 * @param array<string,array<string,mixed>> $segments       Extracted segments.
+	 * @param string                            $source         Fetch source (`loopback`, `public`, `raw_html`, `local_scheduled`, etc.).
+	 * @param bool                              $updateBaseline Whether to update `_evot_last_total_segments` baseline.
 	 * @return bool True when meta was (re)written.
 	 */
-	public static function storeSegIndex( int $post_id, array $segments, string $source = '' ): bool {
+	public static function storeSegIndex( int $post_id, array $segments, string $source = '', bool $updateBaseline = true ): bool {
 		if ( $post_id <= 0 || ! function_exists( 'update_post_meta' ) ) {
 			return false;
 		}
@@ -764,6 +767,9 @@ final class DomExtractor {
 		update_post_meta( $post_id, '_evot_seg_index_at', $now );
 		if ( '' !== $source ) {
 			update_post_meta( $post_id, '_evot_seg_index_source', $source );
+			if ( $updateBaseline && ! self::isPartialIndexSource( $source ) && 'raw_html' !== $source ) {
+				update_post_meta( $post_id, '_evot_last_total_segments', count( $index ) );
+			}
 		}
 		if ( is_array( $old ) && $old === $index ) {
 			return false;
