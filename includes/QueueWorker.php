@@ -683,6 +683,118 @@ final class QueueWorker {
 	}
 
 	/**
+	 * Build a concise, human-readable Chinese explanation of why a post is pending and what segment types are missing (v1.5.2).
+	 *
+	 * @param array<string,int> $byCtx      Missing segment counts grouped by `ctx`.
+	 * @param int               $dirtyCount Total missing unique segments (0 when segment index unavailable).
+	 * @param string            $reason     Queue reason (`publish`|`modified`|`upgrade_audit`|`scheduled_prefetch`|...).
+	 * @param float             $minCov     Lowest current coverage percentage across pending languages.
+	 */
+	public static function formatChangeSummary( array $byCtx, int $dirtyCount, string $reason, float $minCov = 0.0 ): string {
+		if ( 'scheduled_prefetch' === $reason ) {
+			return $dirtyCount > 0
+				? sprintf( '定时发布预翻 · %d 段（未上线）', $dirtyCount )
+				: '定时发布预翻（未上线）';
+		}
+
+		$ctxLabels = array(
+			'alt'       => '图片 alt',
+			'title'     => 'SEO 标题',
+			'meta_desc' => 'SEO 描述',
+			'jsonld'    => '结构化数据',
+			'attr'      => '属性文案',
+			'js_ui'     => '交互提示',
+			'block'     => '正文段落',
+			'body'      => '正文',
+		);
+
+		if ( $dirtyCount > 0 && ! empty( $byCtx ) ) {
+			if ( 1 === count( $byCtx ) && isset( $byCtx['alt'] ) ) {
+				return sprintf( '仅改了图片 alt（%d 段）', (int) $byCtx['alt'] );
+			}
+			$nonSeo = array_diff( array_keys( $byCtx ), array( 'title', 'meta_desc', 'jsonld' ) );
+			if ( empty( $nonSeo ) ) {
+				return sprintf( '仅改了 SEO 标题/描述（%d 段）', $dirtyCount );
+			}
+
+			arsort( $byCtx );
+			$parts = array();
+			foreach ( array_slice( $byCtx, 0, 2, true ) as $ck => $cnt ) {
+				$parts[] = ( $ctxLabels[ $ck ] ?? $ck ) . ' ' . (int) $cnt;
+			}
+			$detail = implode( ' / ', $parts );
+
+			if ( 'retranslate' === $reason || 'retranslate_all' === $reason ) {
+				return sprintf( '手动重翻（%d 段 · %s）', $dirtyCount, $detail );
+			}
+			if ( 'publish' === $reason || $minCov < 50.0 ) {
+				return sprintf( '新发布待译（%d 段 · %s）', $dirtyCount, $detail );
+			}
+			return sprintf( '增量更新（%d 段 · %s）', $dirtyCount, $detail );
+		}
+
+		switch ( $reason ) {
+			case 'publish':
+				return '新发布待译';
+			case 'modified':
+				return $minCov >= 90.0 ? '已修改 · 局部增量待补翻' : '已修改待补翻';
+			case 'upgrade_audit':
+				return '体检检出缺段';
+			case 'theme_changed':
+				return '主题模板变更复检';
+			case 'retranslate':
+			case 'retranslate_all':
+				return '手动触发重翻';
+			default:
+				return '待补翻';
+		}
+	}
+
+	/**
+	 * Zero-HTTP O(1) dirty-segment type breakdown from persisted `_evot_seg_index` + compiled snapshots (v1.5.2).
+	 *
+	 * @param int               $post_id Post ID.
+	 * @param array<int,string> $langs   Pending target languages.
+	 * @param string            $reason  Queue reason.
+	 * @param float             $minCov  Lowest stored coverage percentage.
+	 * @return array{dirty_count:int,by_ctx:array<string,int>,summary:string}
+	 */
+	public static function summarizeDirtyFromIndex( int $post_id, array $langs, string $reason, float $minCov = 0.0 ): array {
+		$byCtx      = array();
+		$dirtyCount = 0;
+
+		if ( $post_id > 0 && ! empty( $langs ) && class_exists( __NAMESPACE__ . '\\DomExtractor' ) && method_exists( __NAMESPACE__ . '\\DomExtractor', 'loadSegIndex' ) ) {
+			$idx = DomExtractor::loadSegIndex( $post_id );
+			if ( ! empty( $idx ) ) {
+				$maps = array();
+				foreach ( $langs as $lc ) {
+					$maps[ $lc ] = BundleStore::loadRenderMap( $lc, $post_id );
+				}
+				foreach ( $idx as $hash => $meta ) {
+					$missingAny = false;
+					foreach ( $maps as $map ) {
+						if ( ! isset( $map[ $hash ] ) || '' === trim( (string) $map[ $hash ] ) ) {
+							$missingAny = true;
+							break;
+						}
+					}
+					if ( $missingAny ) {
+						++$dirtyCount;
+						$ctx           = is_array( $meta ) ? (string) ( $meta[0] ?? 'body' ) : 'body';
+						$byCtx[ $ctx ] = (int) ( $byCtx[ $ctx ] ?? 0 ) + 1;
+					}
+				}
+			}
+		}
+
+		return array(
+			'dirty_count' => $dirtyCount,
+			'by_ctx'      => $byCtx,
+			'summary'     => self::formatChangeSummary( $byCtx, $dirtyCount, $reason, $minCov ),
+		);
+	}
+
+	/**
 	 * Millisecond-fast pending incremental queue summary grouped by `post_id` (no DOM scan).
 	 * Used by `GET /queue/pending`, `Notifier` email digests, and Mode A incremental prompts.
 	 *
@@ -711,7 +823,7 @@ final class QueueWorker {
 		$pTbl         = $wpdb->posts;
 		$activeLangs  = array_values( $activeLangs );
 		$placeholders = implode( ',', array_fill( 0, count( $activeLangs ), '%s' ) );
-		$sql          = "SELECT q.post_id, q.lang, q.reason, q.status, q.attempts, q.updated_at, p.post_status, p.post_type, p.post_title FROM {$qTbl} q LEFT JOIN {$pTbl} p ON p.ID = q.post_id WHERE q.status IN ('pending','failed') AND q.lang IN ({$placeholders}) ORDER BY (q.reason = 'scheduled_prefetch') ASC, q.updated_at DESC, q.post_id ASC";
+		$sql          = "SELECT q.post_id, q.lang, q.reason, q.status, q.attempts, q.updated_at, p.post_status, p.post_type, p.post_title, p.post_modified FROM {$qTbl} q LEFT JOIN {$pTbl} p ON p.ID = q.post_id WHERE q.status IN ('pending','failed') AND q.lang IN ({$placeholders}) ORDER BY (q.reason = 'scheduled_prefetch') ASC, q.updated_at DESC, q.post_id ASC";
 		$rows         = $wpdb->get_results( $wpdb->prepare( $sql, ...$activeLangs ), ARRAY_A );
 
 		$allPostsLangs   = array();
@@ -762,6 +874,7 @@ final class QueueWorker {
 					'reason'          => $effReason,
 					'reasons_by_lang' => array(),
 					'updated_at'      => (string) ( $row['updated_at'] ?? '' ),
+					'post_modified'   => (string) ( $row['post_modified'] ?? '' ),
 					'langs'           => array(),
 					'coverages'       => array(),
 				);
@@ -772,6 +885,17 @@ final class QueueWorker {
 				$grouped[ $pid ]['reasons_by_lang'][ $lang ] = $effReason;
 				$grouped[ $pid ]['coverages'][ $lang ]       = BundleStore::getCoverage( $lang, $pid );
 			}
+		}
+
+		// Attach zero-HTTP min_coverage & change_summary metadata per pending post (v1.5.2).
+		foreach ( $grouped as $pid => $gItem ) {
+			$covVals = array_values( (array) $gItem['coverages'] );
+			$minCov  = ! empty( $covVals ) ? (float) min( $covVals ) : 0.0;
+			$dInfo   = self::summarizeDirtyFromIndex( (int) $pid, (array) $gItem['langs'], (string) $gItem['reason'], $minCov );
+			$grouped[ $pid ]['min_coverage']   = round( $minCov, 1 );
+			$grouped[ $pid ]['dirty_count']    = (int) $dInfo['dirty_count'];
+			$grouped[ $pid ]['dirty_by_ctx']   = (array) $dInfo['by_ctx'];
+			$grouped[ $pid ]['change_summary'] = (string) $dInfo['summary'];
 		}
 
 		// Self-heal any stale rows belonging to trashed/unpublished/deleted posts.

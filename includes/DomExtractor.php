@@ -1390,10 +1390,48 @@ final class DomExtractor {
 	}
 
 	/**
+	 * Determine whether an HTTP 3xx `Location` header redirects to a genuinely different page/host
+	 * (as opposed to benign http->https, www, or trailing-slash canonicalization of the same URL) (v1.5.2).
+	 */
+	public static function isDifferentRedirectTarget( string $expectedUrl, string $location ): bool {
+		$loc = trim( $location );
+		if ( '' === $loc ) {
+			return false;
+		}
+		if ( 0 === strpos( $loc, '//' ) ) {
+			$scheme = (string) parse_url( $expectedUrl, PHP_URL_SCHEME );
+			$loc    = ( '' !== $scheme ? $scheme : 'https' ) . ':' . $loc;
+		} elseif ( 0 === strpos( $loc, '/' ) ) {
+			$scheme = (string) parse_url( $expectedUrl, PHP_URL_SCHEME );
+			$host   = (string) parse_url( $expectedUrl, PHP_URL_HOST );
+			$port   = parse_url( $expectedUrl, PHP_URL_PORT );
+			$origin = ( '' !== $scheme ? $scheme : 'https' ) . '://' . $host . ( $port ? ':' . $port : '' );
+			$loc    = $origin . $loc;
+		}
+		$stripWww = static function ( string $h ): string {
+			$h = strtolower( trim( $h ) );
+			return 0 === strpos( $h, 'www.' ) ? substr( $h, 4 ) : $h;
+		};
+		$normPath = static function ( string $rawPath ): string {
+			$dec = rawurldecode( $rawPath );
+			$p   = Router::stripHomePath( $dec );
+			return '/' . trim( $p, '/' );
+		};
+		$expHost = $stripWww( (string) parse_url( $expectedUrl, PHP_URL_HOST ) );
+		$locHost = $stripWww( (string) parse_url( $loc, PHP_URL_HOST ) );
+		if ( '' !== $expHost && '' !== $locHost && $locHost !== $expHost ) {
+			return true;
+		}
+		$expPath = $normPath( (string) parse_url( $expectedUrl, PHP_URL_PATH ) );
+		$locPath = $normPath( (string) parse_url( $loc, PHP_URL_PATH ) );
+		return $locPath !== $expPath;
+	}
+
+	/**
 	 * Shared same-origin internal HTML fetcher (loopback-first with fast 3s connect timeout, negative cache,
-	 * identity verification on both tiers, & public fallback) (v1.4.4).
+	 * identity verification on both tiers, 301/302 redirect classification, & public fallback) (v1.4.4 / v1.5.2).
 	 *
-	 * @return array{ok:bool,html:string,source:string,http_code:int,error:string}
+	 * @return array{ok:bool,html:string,source:string,http_code:int,error:string,redirect_target?:string}
 	 */
 	private static function fetchInternalHtmlDetailed( string $targetUrl, bool $disableTranslation, int $post_id = 0 ): array {
 		if ( ! self::isSameOriginUrl( $targetUrl ) ) {
@@ -1415,13 +1453,15 @@ final class DomExtractor {
 			);
 		}
 
-		$plan     = self::fetchPlan( $targetUrl, $disableTranslation, $post_id );
-		$tiers    = array();
+		$plan           = self::fetchPlan( $targetUrl, $disableTranslation, $post_id );
+		$tiers          = array();
 		foreach ( $plan['tiers'] as $tierDef ) {
 			$tiers[ $tierDef['source'] ] = $tierDef;
 		}
-		$errors   = array();
-		$lastCode = 0;
+		$errors         = array();
+		$lastCode       = 0;
+		$redirectCode   = 0;
+		$redirectTarget = '';
 
 		// Tier 1: Fast internal container/Apache loopback when running on standard 80/443 without custom port
 		// (skipped for 5 min if loopback connection was recently refused).
@@ -1475,14 +1515,21 @@ final class DomExtractor {
 						? 'loopback: empty HTTP 200 body'
 						: 'loopback: identity mismatch (wrong vhost, error/challenge page, or unexpected redirect)';
 				} else {
+					if ( in_array( $lastCode, array( 301, 302, 303, 307, 308 ), true ) ) {
+						$locHdr = function_exists( 'wp_remote_retrieve_header' ) ? trim( (string) wp_remote_retrieve_header( $localResp, 'location' ) ) : '';
+						if ( '' === $locHdr || self::isDifferentRedirectTarget( $targetUrl, $locHdr ) ) {
+							$redirectCode   = $lastCode;
+							$redirectTarget = $locHdr;
+						}
+					}
 					$errors[] = 'loopback: HTTP ' . $lastCode;
 				}
 			}
 		}
 
 		// Tier 2: Public URL fallback with generous timeout & full identity verification.
-		$pubTier = $tiers['public'];
-		$resp    = wp_remote_get(
+		$pubTier         = $tiers['public'];
+		$resp            = wp_remote_get(
 			$pubTier['url'],
 			array(
 				'timeout'     => $pubTier['timeout'],
@@ -1491,6 +1538,7 @@ final class DomExtractor {
 				'headers'     => $pubTier['headers'],
 			)
 		);
+		$pubMismatch     = false;
 		if ( is_wp_error( $resp ) ) {
 			$errors[] = 'public: ' . $resp->get_error_message();
 		} else {
@@ -1506,12 +1554,38 @@ final class DomExtractor {
 				);
 			}
 			if ( 200 === $lastCode ) {
-				$errors[] = '' === trim( $pubBody )
-					? 'public: empty HTTP 200 body'
-					: 'public: identity mismatch (wrong vhost, error/challenge page, or unexpected redirect)';
+				if ( '' === trim( $pubBody ) ) {
+					$errors[] = 'public: empty HTTP 200 body';
+				} else {
+					$pubMismatch = true;
+					$errors[]    = 'public: identity mismatch (wrong vhost, error/challenge page, or unexpected redirect)';
+				}
 			} else {
+				if ( in_array( $lastCode, array( 301, 302, 303, 307, 308 ), true ) ) {
+					$pubLoc = function_exists( 'wp_remote_retrieve_header' ) ? trim( (string) wp_remote_retrieve_header( $resp, 'location' ) ) : '';
+					if ( '' === $pubLoc || self::isDifferentRedirectTarget( $targetUrl, $pubLoc ) ) {
+						$redirectCode   = $lastCode;
+						$redirectTarget = $pubLoc;
+					}
+				}
 				$errors[] = 'public: HTTP ' . $lastCode;
 			}
+		}
+
+		// v1.5.2: Recognize genuine 301/302 redirected legacy posts cleanly (not a fetch failure!).
+		if ( $redirectCode > 0 && ( $pubMismatch || in_array( $lastCode, array( 301, 302, 303, 307, 308 ), true ) ) ) {
+			return array(
+				'ok'              => false,
+				'html'            => '',
+				'source'          => 'redirected',
+				'http_code'       => $redirectCode,
+				'redirect_target' => $redirectTarget,
+				'error'           => sprintf(
+					'Redirected (%d) to %s',
+					$redirectCode,
+					'' !== $redirectTarget ? $redirectTarget : 'another URL'
+				),
+			);
 		}
 
 		$errStr = implode( '; ', $errors );

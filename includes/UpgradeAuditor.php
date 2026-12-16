@@ -77,6 +77,8 @@ final class UpgradeAuditor {
 				'enqueued_jobs'          => 0,
 				'fetch_failed_count'     => 0,
 				'failed_urls'            => array(),
+				'redirected_count'       => 0,
+				'redirected_urls'        => array(),
 				'findings_a'             => array(),
 				'findings_b'             => array(),
 				'email_sent_version'     => '',
@@ -112,6 +114,7 @@ final class UpgradeAuditor {
 			'class_b_count'          => (int) $s['class_b_count'],
 			'enqueued_jobs'          => (int) $s['enqueued_jobs'],
 			'fetch_failed_count'     => (int) ( $s['fetch_failed_count'] ?? 0 ),
+			'redirected_count'       => (int) ( $s['redirected_count'] ?? 0 ),
 			'started_at'             => (int) $s['started_at'],
 			'finished_at'            => (int) $s['finished_at'],
 			'resolved_at'            => (int) $s['resolved_at'],
@@ -200,6 +203,8 @@ final class UpgradeAuditor {
 			'enqueued_jobs'          => 0,
 			'fetch_failed_count'     => 0,
 			'failed_urls'            => array(),
+			'redirected_count'       => 0,
+			'redirected_urls'        => array(),
 			'findings_a'             => array(),
 			'findings_b'             => array(),
 			'email_sent_version'     => (string) ( $prev['email_sent_version'] ?? '' ),
@@ -247,6 +252,8 @@ final class UpgradeAuditor {
 			'enqueued_jobs'          => 0,
 			'fetch_failed_count'     => 0,
 			'failed_urls'            => array(),
+			'redirected_count'       => 0,
+			'redirected_urls'        => array(),
 			'findings_a'             => array(),
 			'findings_b'             => array(),
 			'email_sent_version'     => (string) ( $prev['email_sent_version'] ?? '' ),
@@ -517,6 +524,19 @@ final class UpgradeAuditor {
 							'fetch_http_code' => (int) ( $fetchDet['http_code'] ?? 200 ),
 							'fetch_ok'        => true,
 						);
+					} elseif ( 'redirected' === (string) ( $fetchDet['source'] ?? '' ) ) {
+						// v1.5.2: Redirected legacy posts (301/302 -> another URL) are skipped cleanly without triggering fetch-failure warnings.
+						$canWriteCov               = false;
+						$state['redirected_count'] = (int) ( $state['redirected_count'] ?? 0 ) + 1;
+						if ( count( (array) ( $state['redirected_urls'] ?? array() ) ) < 50 ) {
+							$state['redirected_urls'][] = array(
+								'post_id'   => $pid,
+								'title'     => mb_substr( $title, 0, 80, 'UTF-8' ),
+								'url'       => $srcUrl,
+								'http_code' => (int) ( $fetchDet['http_code'] ?? 301 ),
+								'target'    => (string) ( $fetchDet['redirect_target'] ?? '' ),
+							);
+						}
 					} else {
 						// Slow/failed fetch during audit MUST NOT overwrite persisted coverage.php; record failure visibly!
 						$canWriteCov                 = false;
@@ -577,14 +597,27 @@ final class UpgradeAuditor {
 							$state['enqueued_jobs'] = (int) $state['enqueued_jobs'] + $added;
 						}
 						if ( count( (array) $state['findings_a'] ) < 100 ) {
+							$byCtx     = array();
+							$unionSet  = array_flip( (array) ( $bundle['dirty_hashes_union'] ?? array() ) );
+							foreach ( (array) ( $bundle['segments'] ?? array() ) as $seg ) {
+								$sh = (string) ( $seg['seg_hash'] ?? '' );
+								if ( '' !== $sh && isset( $unionSet[ $sh ] ) ) {
+									$sc           = (string) ( $seg['ctx'] ?? 'body' );
+									$byCtx[ $sc ] = (int) ( $byCtx[ $sc ] ?? 0 ) + 1;
+								}
+							}
+							$postMod = ( $pid > 0 && function_exists( 'get_post_field' ) ) ? (string) get_post_field( 'post_modified', $pid ) : '';
 							$state['findings_a'][] = array(
-								'post_id'      => $pid,
-								'title'        => mb_substr( $title, 0, 100, 'UTF-8' ),
-								'url'          => $srcUrl,
-								'langs'        => $dirtyLangs,
-								'dirty_count'  => $maxDirty,
-								'min_coverage' => $minCov,
-								'enqueued'     => $pid > 0,
+								'post_id'        => $pid,
+								'title'          => mb_substr( $title, 0, 100, 'UTF-8' ),
+								'url'            => $srcUrl,
+								'langs'          => $dirtyLangs,
+								'dirty_count'    => $maxDirty,
+								'dirty_by_ctx'   => $byCtx,
+								'change_summary' => QueueWorker::formatChangeSummary( $byCtx, $maxDirty, 'upgrade_audit', $minCov ),
+								'post_modified'  => $postMod,
+								'min_coverage'   => $minCov,
+								'enqueued'       => $pid > 0,
 							);
 						}
 					}

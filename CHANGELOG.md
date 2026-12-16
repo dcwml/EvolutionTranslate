@@ -2,6 +2,17 @@
 
 All notable changes to **EvolutionTranslate** are documented in this file.
 
+## [1.5.2] - 2026-12-16
+
+### Improved (Zero-Anxiety Queue Transparency & 301/302 Redirect Recognition)
+- **Clean 301/302 Redirect Recognition in Audits (`DomExtractor`, `UpgradeAuditor`, `Admin`)**:
+  - Added `DomExtractor::isDifferentRedirectTarget()` and updated `fetchInternalHtmlDetailed()` so legacy posts/pages configured with 301/302/307/308 redirects to a different URL or host return `source = 'redirected'` + `redirect_target` instead of logging false fetch failures.
+  - `UpgradeAuditor::runTick()` tracks skipped redirected URLs under `redirected_count` / `redirected_urls` (never inflating `fetch_failed_count` or triggering yellow failure warnings); the Dashboard Audit Card displays skipped 301/302 pages inside a calm collapsed `<details>` list.
+- **Transparent Pending Queue & Audit Change Breakdown (`QueueWorker`, `UpgradeAuditor`, `Admin`)**:
+  - `QueueWorker::getPendingSummary()` now includes `post_modified`, `min_coverage`, `dirty_count`, `dirty_by_ctx`, and a zero-HTTP human-readable `change_summary` (derived from `_evot_seg_index` + compiled snapshots, e.g., `仅改了图片 alt（3 段）` vs `新发布待译` vs `定时发布预翻（未上线）`).
+  - Added a V5 monochrome **「当前待补翻队列明细（变更透明溯源）」** card to the Dashboard Overview (shown whenever pending items exist) plus a **变动详情 / 最后修改** column on Audit Class-A rows so site owners instantly see why any post entered the queue.
+  - Expanded portable regression suite (`tests/v152-ux.php`) to **814 assertions**.
+
 ## [1.5.1] - 2026-12-15
 
 ### Fixed & Hardened (Post-v1.5.0 Deep Audit Hotfix — P0/P1/P2)

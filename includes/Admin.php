@@ -650,6 +650,66 @@ final class Admin {
 							</div>
 						</div>
 
+						<!-- v1.5.2 Transparent Pending Queue Breakdown (shows WHY each post is queued & last modified time) -->
+						<?php
+						$pendingPreview = $pendingPosts > 0 ? QueueWorker::getPendingSummary( 15, true ) : array( 'items' => array(), 'pending_posts' => 0 );
+						$pendingItems   = (array) ( $pendingPreview['items'] ?? array() );
+						if ( ! empty( $pendingItems ) ) :
+							$pubPendingCnt = QueueWorker::countPublishedPendingPosts();
+							$schPendingCnt = max( 0, (int) $pendingPreview['pending_posts'] - $pubPendingCnt );
+							?>
+							<div class="evos-card evos-mt-14" id="evotPendingQueueCard">
+								<div class="evos-card__head">
+									<div>
+										<h2>当前待补翻队列明细（变更透明溯源）</h2>
+										<p class="evos-hint">每次换图改 <code>alt</code>、微调文案或发布新文章都会实时进入本队列；本机定时巡检或模式 B 队列会自动静默补齐，无需人工逐篇核查。</p>
+									</div>
+									<span class="evos-chip">
+										<span class="evos-dot <?php echo $pubPendingCnt > 0 ? 'evos-dot--warn' : 'evos-dot--ok'; ?>"></span>
+										<?php
+										echo '已发布待补 ' . (int) $pubPendingCnt . ' 篇';
+										if ( $schPendingCnt > 0 ) {
+											echo ' · 定时预翻 ' . (int) $schPendingCnt . ' 篇';
+										}
+										?>
+									</span>
+								</div>
+								<div class="evos-tbl-wrap evos-mt-10">
+									<table class="evos-tbl">
+										<thead>
+											<tr>
+												<th>页面 / 文章</th>
+												<th>入队原因与变动详情</th>
+												<th style="width:142px;">最后修改时间</th>
+												<th class="evos-num-col" style="width:92px;">最低覆盖率</th>
+											</tr>
+										</thead>
+										<tbody>
+											<?php foreach ( $pendingItems as $pi ) : ?>
+												<?php
+												$piMod = (string) ( $pi['post_modified'] ?? '' );
+												if ( '' === $piMod ) {
+													$piMod = (string) ( $pi['updated_at'] ?? '' );
+												}
+												$piModShort = strlen( $piMod ) >= 16 ? substr( $piMod, 0, 16 ) : $piMod;
+												?>
+												<tr>
+													<td>
+														<a href="<?php echo esc_url( admin_url( 'admin.php?page=' . self::MENU_SLUG . '&tab=studio&post_id=' . (int) ( $pi['post_id'] ?? 0 ) ) ); ?>" style="color:var(--evos-ink);font-weight:600;text-decoration:none;">
+															<?php echo esc_html( '' !== trim( (string) ( $pi['title'] ?? '' ) ) ? (string) $pi['title'] : ( 'Post #' . (int) ( $pi['post_id'] ?? 0 ) ) ); ?>
+														</a>
+													</td>
+													<td><?php echo esc_html( (string) ( $pi['change_summary'] ?? '待补翻' ) ); ?></td>
+													<td class="evos-mono"><?php echo esc_html( $piModShort ); ?></td>
+													<td class="evos-mono evos-num-col"><?php echo esc_html( (string) round( (float) ( $pi['min_coverage'] ?? 0 ), 1 ) ); ?>%</td>
+												</tr>
+											<?php endforeach; ?>
+										</tbody>
+									</table>
+								</div>
+							</div>
+						<?php endif; ?>
+
 						<!-- v1.4.0 Post-Upgrade / On-Demand Site-Wide Missing Translation Audit Card -->
 						<?php
 						$auStatus    = (string) ( $auditState['status'] ?? 'idle' );
@@ -669,7 +729,7 @@ final class Admin {
 						<div class="evos-card evos-mt-14" id="evotAuditCard" data-audit-status="<?php echo esc_attr( $auStatus ); ?>">
 							<div class="evos-card__head">
 								<div>
-									<h2>全站漏翻与 data-* 属性体检中心（v1.5.1）</h2>
+									<h2>全站漏翻与 data-* 属性体检中心（v1.5.2）</h2>
 									<p class="evos-hint">插件升级后自动异步分片巡检（打开本页自动每 2 秒静默推进直至完成），仅 A 类待译页标红；B 类经外语页二次核验消误报并默认折叠展示。</p>
 								</div>
 								<span class="evos-chip" id="evotAuditStatusChip">
@@ -707,11 +767,33 @@ final class Admin {
 								<?php endif; ?>
 							</div>
 
-							<?php $auFetchFailed = (int) ( $auditState['fetch_failed_count'] ?? 0 ); ?>
+							<?php
+							$auFetchFailed     = (int) ( $auditState['fetch_failed_count'] ?? 0 );
+							$auRedirectedCount = (int) ( $auditState['redirected_count'] ?? 0 );
+							$auRedirectedUrls  = (array) ( $auditState['redirected_urls'] ?? array() );
+							?>
 							<?php if ( $auFetchFailed > 0 && ! $auIsRunning ) : ?>
 								<p class="evos-hint evos-mt-10" style="color:#B45309;margin-bottom:0;">
 									提示：本次扫描中有 <strong><?php echo $auFetchFailed; ?></strong> 个页面抓取失败或触发保护（已自动保留原覆盖率，未被降级）；可在「AI 接管 &amp; 自动队列」调高源页抓取超时或使用 <code>POST /recheck</code> 传入 HTML 精准复检。
 								</p>
+							<?php endif; ?>
+							<?php if ( $auRedirectedCount > 0 && ! $auIsRunning ) : ?>
+								<details class="evos-mt-10" style="border:1px solid var(--evos-border);border-radius:8px;padding:8px 12px;background:var(--evos-page);">
+									<summary style="cursor:pointer;font-size:12px;color:#52525B;list-style:none;">
+										已自动跳过 <strong><?php echo $auRedirectedCount; ?></strong> 个 301/302 重定向老页面（无需重复翻译，不影响收录 · 点击查看明细）
+									</summary>
+									<ul style="margin:8px 0 0 16px;font-size:12px;color:#52525B;">
+										<?php foreach ( array_slice( $auRedirectedUrls, 0, 20 ) as $ru ) : ?>
+											<li>
+												<span class="evos-mono">[<?php echo (int) ( $ru['http_code'] ?? 301 ); ?>]</span>
+												<?php echo esc_html( (string) ( $ru['title'] ?? ( '#' . (int) ( $ru['post_id'] ?? 0 ) ) ) ); ?>
+												<?php if ( ! empty( $ru['target'] ) ) : ?>
+													&rarr; <code class="evos-mono"><?php echo esc_html( (string) $ru['target'] ); ?></code>
+												<?php endif; ?>
+											</li>
+										<?php endforeach; ?>
+									</ul>
+								</details>
 							<?php endif; ?>
 
 							<?php if ( $auResolved && ! $auIsRunning ) : ?>
@@ -727,6 +809,7 @@ final class Admin {
 											<thead>
 												<tr>
 													<th>页面 / 文章</th>
+													<th>变动详情 / 最后修改</th>
 													<th>待补翻语种</th>
 													<th class="evos-num-col">脏段数</th>
 													<th class="evos-num-col">最低覆盖率</th>
@@ -734,11 +817,22 @@ final class Admin {
 											</thead>
 											<tbody>
 												<?php foreach ( array_slice( $auFindingsA, 0, 20 ) as $fa ) : ?>
+													<?php
+													$faSum = (string) ( $fa['change_summary'] ?? '' );
+													$faMod = (string) ( $fa['post_modified'] ?? '' );
+													$faModShort = strlen( $faMod ) >= 16 ? substr( $faMod, 0, 16 ) : $faMod;
+													?>
 													<tr>
 														<td>
 															<a href="<?php echo esc_url( admin_url( 'admin.php?page=' . self::MENU_SLUG . '&tab=studio&post_id=' . (int) ( $fa['post_id'] ?? 0 ) ) ); ?>" style="color:var(--evos-ink);font-weight:600;text-decoration:none;">
 																<?php echo esc_html( (string) ( $fa['title'] ?? '#' ) ); ?>
 															</a>
+														</td>
+														<td>
+															<span><?php echo esc_html( '' !== $faSum ? $faSum : '待补翻' ); ?></span>
+															<?php if ( '' !== $faModShort ) : ?>
+																<span class="evos-muted evos-mono" style="margin-left:6px;font-size:11.5px;"><?php echo esc_html( $faModShort ); ?></span>
+															<?php endif; ?>
 														</td>
 														<td class="evos-mono"><?php echo esc_html( implode( ', ', array_map( 'strtoupper', (array) ( $fa['langs'] ?? array() ) ) ) ); ?></td>
 														<td class="evos-mono evos-num-col"><?php echo (int) ( $fa['dirty_count'] ?? 0 ); ?></td>

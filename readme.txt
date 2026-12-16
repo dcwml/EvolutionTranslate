@@ -4,7 +4,7 @@ Tags: translation, multilingual, seo, hreflang, ai-localization
 Requires at least: 5.8
 Tested up to: 6.8
 Requires PHP: 7.4
-Stable tag: 1.5.1
+Stable tag: 1.5.2
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -15,6 +15,10 @@ AI-native whole-page semantic localization engine with O(1) compiled PHP snapsho
 EvolutionTranslate replaces bloated legacy translation plugins with an O(1) zero-SQL compiled snapshot architecture, whole-sentence inline-tag reordering, a 95% Readiness Indexation Gate, Contact Form 7 inquiry language attribution, and native EvolutionCache synergy.
 
 == Changelog ==
+
+= 1.5.2 =
+* Recognized 301/302/307/308 redirected legacy posts cleanly (`DomExtractor`, `UpgradeAuditor`, `Admin`): `fetchInternalHtmlDetailed()` classifies cross-URL redirects as `source = 'redirected'` with `redirect_target`, and site-wide audits record them under calm `redirected_count` / `redirected_urls` instead of yellow `fetch_failed_count` alerts.
+* Added transparent zero-HTTP change summaries (`QueueWorker`, `UpgradeAuditor`, `Admin`): `getPendingSummary()` and Audit Class-A rows now expose `post_modified`, `min_coverage`, `dirty_by_ctx`, and human-readable `change_summary` (e.g., alt-only image swaps vs new publishes vs scheduled pre-translations), rendered in a clean Dashboard Pending Queue Breakdown card (814 regression assertions).
 
 = 1.5.1 =
 * Fixed scheduled-post publish handoff (`QueueWorker`, `WorkPackages`): `future -> publish` now clears prefetch/content hashes, bypasses `recalcPostCoverageLocal()`, unconditionally queues all active languages with `reason = 'publish'` (resisting immediate `save_post:99` overwrites), and guards in-flight `scheduled_prefetch` `/work/submit` calls so partial local HTML never writes `coverage.php` or closes the published queue row.

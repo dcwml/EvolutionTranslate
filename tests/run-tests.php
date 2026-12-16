@@ -1,6 +1,6 @@
 <?php
 /**
- * Self-contained portable unit & pipeline test suite for EvolutionTranslate v1.5.1.
+ * Self-contained portable unit & pipeline test suite for EvolutionTranslate v1.5.2.
  * Runs in pure PHP 7.4+ without requiring a live MySQL instance (for CI & pre-packaging gates).
  */
 
@@ -8,7 +8,7 @@ declare(strict_types=1);
 
 define( 'ABSPATH', __DIR__ . '/' );
 define( 'WP_CONTENT_DIR', sys_get_temp_dir() . '/evot_test_wp_content_' . getmypid() );
-define( 'EVOT_VERSION', '1.5.1' );
+define( 'EVOT_VERSION', '1.5.2' );
 define( 'EVOT_FILE', dirname( __DIR__ ) . '/evolution-translate.php' );
 define( 'EVOT_DIR', dirname( __DIR__ ) . '/' );
 define( 'EVOT_CACHE_DIR', WP_CONTENT_DIR . '/cache/evolution-translate/' );
@@ -1292,6 +1292,9 @@ if ( ! function_exists( 'wp_remote_get' ) ) {
 	function wp_remote_get( string $url, array $args = array() ): array {
 		if ( isset( $GLOBALS['_evot_mock_get_count'] ) ) {
 			++$GLOBALS['_evot_mock_get_count'];
+		}
+		if ( isset( $GLOBALS['_evot_mock_http_cb'] ) && is_callable( $GLOBALS['_evot_mock_http_cb'] ) ) {
+			return (array) call_user_func( $GLOBALS['_evot_mock_http_cb'], $url, $args );
 		}
 		return array( 'code' => 200, 'body' => (string) $GLOBALS['_evot_mock_http_body'] );
 	}
@@ -3562,6 +3565,7 @@ require __DIR__ . '/v150-engine.php';
 require __DIR__ . '/v151-mem.php';
 require __DIR__ . '/v151-api.php';
 require __DIR__ . '/v151-eng.php';
+require __DIR__ . '/v152-ux.php';
 // Clean temporary test directory.
 $it = new RecursiveIteratorIterator(
 	new RecursiveDirectoryIterator( WP_CONTENT_DIR, RecursiveDirectoryIterator::SKIP_DOTS ),

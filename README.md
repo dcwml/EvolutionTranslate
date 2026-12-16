@@ -10,7 +10,7 @@
 [![WordPress](https://img.shields.io/badge/WordPress-5.8%2B-0f172a?style=flat-square)](https://wordpress.org/)
 [![PHP](https://img.shields.io/badge/PHP-7.4%2B-4f46e5?style=flat-square)](https://www.php.net/)
 [![Security](https://img.shields.io/badge/红队加固-5层REST防爆破%20%2B%20零XSS%20%2B%20SSRF锁-16a34a?style=flat-square)](./SECURITY.md)
-[![Tests](https://img.shields.io/badge/回归门禁-799%20项断言全通-09090b?style=flat-square)](#验证与开发)
+[![Tests](https://img.shields.io/badge/回归门禁-814%20项断言全通-09090b?style=flat-square)](#验证与开发)
 [![License](https://img.shields.io/badge/许可证-GPLv2%2B-64748b?style=flat-square)](./LICENSE)
 
 [核心优势对比](#为什么我们比市面上的多语言插件更好) ·
@@ -25,6 +25,17 @@
 ---
 
 **核心一句话**：把传统多语言插件的“碎词机翻 + 大表慢查询 + 拖垮 Google 收录”彻底重写——**前台 `0` 次 SQL 查询、整句级母语语序重排、未满 `95%` 自动防收录保护、静态页一次精翻永久锁死、日更博客全自动翻译，并通过开放 REST API 原生支持任意 AI 编程工具（Cursor / Claude Code / Codex / Windsurf / ZCode / Antigravity 等）一键零 API 费远程接管与每日定时增量巡检。**
+
+---
+
+## v1.5.2 更新说明（301/302 重定向老页静默跳过 + 待译队列改动透明溯源）
+
+1. **体检中心自动识别并跳过 301/302 重定向老文章（告别假“抓取失败”黄警）**：
+   - `DomExtractor::fetchInternalHtmlDetailed()` 新增 `isDifferentRedirectTarget()`，将已配置 301/302/307/308 跳转到其他 URL/域名的老文章精准识别为 `source = 'redirected'`（记录 `redirect_target` 且不刷错误日志）；
+   - `UpgradeAuditor` 单独统计 `redirected_count` / `redirected_urls`，不再计入 `fetch_failed_count` 报黄，后台以默认折叠的灰色明细条展示。
+2. **后台待译队列与体检表新增「变更透明溯源」**：
+   - `QueueWorker::getPendingSummary()` 零 HTTP 附加 `post_modified`（最后修改时间）、`min_coverage`、`dirty_by_ctx` 与中文 `change_summary`（一眼看清是「仅改了图片 alt（3 段）」「新发布待译」还是「定时发布预翻（未上线）」）；
+   - 概览大盘新增 V5 单色 **「当前待补翻队列明细」** 卡片与体检 A 类 **「变动详情 / 最后修改」** 列，回归测试扩充至 **814 项断言**。
 
 ---
 
@@ -309,7 +320,7 @@ wp evolutiontranslate rotate_key             # 一键轮换 REST API 接管密�
 
 ## 验证与开发
 
-本插件自带零外部依赖的回归测试套件（`v1.5.1` 共 **799 项断言**）：
+本插件自带零外部依赖的回归测试套件（`v1.5.2` 共 **814 项断言**）：
 
 ```bash
 php -l evolution-translate.php
