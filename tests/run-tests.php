@@ -3694,7 +3694,9 @@ evot_assert( ArchiveTranslator::termAllowedTaxonomy( 'category' ) && ! ArchiveTr
 evot_assert( ! ArchiveTranslator::termAllowedTaxonomy( '' ), 'Empty taxonomy never allowed' );
 Options::patch( array( 'archive_taxonomies' => array() ) );
 evot_assert( array( 'category', 'post_tag', 'product_cat' ) === ArchiveTranslator::archiveTaxonomies(), 'Empty whitelist auto-detects public taxonomies minus blocked internals' );
+evot_assert( "category\npost_tag\nproduct_cat" === ArchiveTranslator::editorWhitelistLines(), 'Admin editor textarea pre-fills the auto-detected taxonomy list when nothing stored' );
 Options::patch( array( 'archive_taxonomies' => array( 'category' ) ) );
+evot_assert( 'category' === ArchiveTranslator::editorWhitelistLines(), 'Admin editor textarea mirrors the stored whitelist once materialized' );
 
 // 34d. Enumeration: whitelisted term archives + public has_archive CPT archives.
 $GLOBALS['_evot_mock_terms']     = array(

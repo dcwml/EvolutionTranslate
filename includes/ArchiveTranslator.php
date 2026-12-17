@@ -196,6 +196,16 @@ final class ArchiveTranslator {
 	}
 
 	/**
+	 * Newline-separated taxonomy whitelist pre-filled for the Admin editor: the stored whitelist when
+	 * one exists, otherwise the auto-detected public taxonomy list — so users edit from a concrete
+	 * list instead of having to collect slugs themselves. Saving the form materializes the list
+	 * (newly registered taxonomies then require manual addition).
+	 */
+	public static function editorWhitelistLines(): string {
+		return implode( "\n", self::archiveTaxonomies() );
+	}
+
+	/**
 	 * Public post types with a queryable archive, minus attachments.
 	 *
 	 * @return array<int,string>

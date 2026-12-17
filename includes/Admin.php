@@ -1463,8 +1463,9 @@ final class Admin {
 									</div>
 									<p class="evos-hint">整页扫描分类 / 标签 / 自定义分类法归档页与 CPT 归档页（含归档模板文案、term 名称与描述、SEO 标题与描述），译文进全站词典后整页替换；达标归档自动放行收录并进 hreflang / 分类 Sitemap，未扫描的归档依旧严格 noindex 兜底。</p>
 									<div class="evos-field evos-mt-8">
-										<label class="evos-lbl">分类法白名单（每行或逗号一个，留空 = 自动包含全部公开分类法）</label>
-										<textarea name="<?php echo esc_attr( Options::OPT ); ?>[archive_taxonomies]" rows="2" class="evos-input evos-mono" placeholder="category&#10;post_tag&#10;product_cat"><?php echo esc_html( implode( "\n", (array) ( $opts['archive_taxonomies'] ?? array() ) ) ); ?></textarea>
+										<label class="evos-lbl">分类法白名单（已按当前站点自动填入公开分类法，可直接增删改后保存；每行或逗号一个）</label>
+										<textarea name="<?php echo esc_attr( Options::OPT ); ?>[archive_taxonomies]" rows="3" class="evos-input evos-mono" placeholder="category&#10;post_tag&#10;product_cat"><?php echo esc_html( ArchiveTranslator::editorWhitelistLines() ); ?></textarea>
+										<p class="evos-hint">首次保存即固化为当前清单——此后站点新注册的分类法不再自动加入，需在此手动补一行。</p>
 									</div>
 									<div class="evos-btn-row evos-mt-10">
 										<button type="button" class="evos-btn evos-btn--sec" id="evotBtnScanArchives">扫描并翻译归档页</button>
