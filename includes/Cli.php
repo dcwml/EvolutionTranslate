@@ -308,6 +308,38 @@ final class Cli extends \WP_CLI_Command {
 	}
 
 	/**
+	 * Scan + translate archive pages (term taxonomy archives & CPT archives) into the global dictionary (v1.5.3).
+	 *
+	 * ## OPTIONS
+	 *
+	 * [--force]
+	 * : Rescan archives even when every target language already passes the indexation gate.
+	 *
+	 * ## EXAMPLES
+	 *
+	 *     wp evot scan-archives
+	 *     wp evot scan-archives --force
+	 *
+	 * @subcommand scan-archives
+	 */
+	public function scan_archives( array $args, array $assoc_args ): void {
+		$force = isset( $assoc_args['force'] );
+		$res   = ArchiveTranslator::scanAll( array(), 0, $force );
+		if ( empty( $res['ok'] ) ) {
+			\WP_CLI::error( (string) ( $res['message'] ?? 'Archive scan failed.' ) );
+			return;
+		}
+		foreach ( (array) ( $res['results'] ?? array() ) as $r ) {
+			$coverage = array();
+			foreach ( (array) ( $r['coverage'] ?? array() ) as $lc => $pct ) {
+				$coverage[] = $lc . ':' . $pct . '%';
+			}
+			\WP_CLI::log( sprintf( '  [%s] %s — saved %d/%d segments %s %s', (string) ( $r['ok'] ? 'OK' : 'FAIL' ), (string) ( $r['label'] ?? '' ), (int) ( $r['saved'] ?? 0 ), (int) ( $r['total'] ?? 0 ), $coverage ? '(' . implode( ' ', $coverage ) . ')' : '', empty( $r['ok'] ) ? 'ERROR: ' . (string) ( $r['error'] ?? '' ) : '' ) );
+		}
+		\WP_CLI::success( (string) ( $res['message'] ?? 'Archive scan complete.' ) );
+	}
+
+	/**
 	 * Rotate `X-EvolutionTranslate-Key`.
 	 */
 	public function rotate_key(): void {

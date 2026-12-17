@@ -149,7 +149,6 @@ final class FrontendSwitcher {
 		$srcLang  = Router::sourceLang();
 		$curLang  = Router::currentLang();
 		$srcUrl   = Router::currentSourceUrl();
-		$postId   = SeoHead::currentResolvedPostId();
 		$allCodes = array_merge( array( $srcLang ), $targets );
 
 		$items = array();
@@ -158,7 +157,7 @@ final class FrontendSwitcher {
 			if ( ! $meta ) {
 				continue;
 			}
-			$indexable      = ( $code === $srcLang ) || BundleStore::isIndexable( $code, $postId );
+			$indexable      = ( $code === $srcLang ) || SeoHead::currentIndexableForLang( $code );
 			$items[ $code ] = array(
 				'code'      => $code,
 				'href'      => $meta['href'],

@@ -1,4 +1,4 @@
-/* EvolutionTranslate v1.5.2 — VI 2.0 Admin Console Controller (Zero external deps) */
+/* EvolutionTranslate v1.5.3 — VI 2.0 Admin Console Controller (Zero external deps) */
 (function () {
   'use strict';
 
@@ -704,6 +704,32 @@
           if (res && res.ok) {
             toast('导入完成：提取人工精品 ' + res.imported_human + ' 条，拦截旧机翻垃圾 ' + res.discarded_slop + ' 条！');
           }
+        });
+      });
+    }
+
+    var btnArchScan = document.getElementById('evotBtnScanArchives');
+    if (btnArchScan) {
+      btnArchScan.addEventListener('click', function () {
+        btnArchScan.disabled = true;
+        var hint = document.getElementById('evotScanArchivesHint');
+        if (hint) hint.textContent = '';
+        toast('正在扫描并翻译归档页（分类 / 标签 / 自定义分类法 / CPT 归档）...');
+        api('/archives/scan', 'POST', { budget: 45 }).then(function (res) {
+          btnArchScan.disabled = false;
+          if (res && res.ok) {
+            toast(res.message || '归档扫描完成');
+            if (hint) {
+              hint.textContent = (res.remaining > 0)
+                ? '本轮时间预算用尽，剩余 ' + res.remaining + ' 个归档待推进——再次点击继续。'
+                : '全部归档已推进完毕。';
+            }
+          } else {
+            toast((res && res.message) ? res.message : '归档扫描失败，请稍后重试');
+          }
+        }).catch(function () {
+          btnArchScan.disabled = false;
+          toast('归档扫描请求失败，请检查网络连接或浏览器控制台');
         });
       });
     }

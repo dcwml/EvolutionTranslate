@@ -182,7 +182,7 @@ final class Rest {
 	}
 
 	/**
-	 * Register all 25 REST endpoints.
+	 * Register all 27 REST endpoints.
 	 */
 	public static function registerRoutes(): void {
 		$auth = array( __CLASS__, 'checkAuth' );
@@ -448,6 +448,27 @@ final class Rest {
 				'methods'             => 'POST',
 				'permission_callback' => $auth,
 				'callback'            => array( __CLASS__, 'postDetectProfile' ),
+			)
+		);
+
+		// v1.5.3 archive translation channel (term taxonomy & CPT archives).
+		register_rest_route(
+			self::NS,
+			'/archives',
+			array(
+				'methods'             => 'GET',
+				'permission_callback' => $auth,
+				'callback'            => array( __CLASS__, 'getArchives' ),
+			)
+		);
+
+		register_rest_route(
+			self::NS,
+			'/archives/scan',
+			array(
+				'methods'             => 'POST',
+				'permission_callback' => $auth,
+				'callback'            => array( __CLASS__, 'postArchivesScan' ),
 			)
 		);
 
@@ -1490,6 +1511,70 @@ final class Rest {
 		}
 		$email = isset( $data['email'] ) ? (string) $data['email'] : (string) $request->get_param( 'email' );
 		$res   = Notifier::sendTestEmail( $email );
+		return new \WP_REST_Response( $res, ! empty( $res['ok'] ) ? 200 : 400 );
+	}
+
+	/**
+	 * 10d) GET `/archives` (v1.5.3): List every translatable archive view with per-language coverage
+	 * and gate status (negative coverage keys). Empty list when `translate_archives` is off.
+	 */
+	public static function getArchives( \WP_REST_Request $request ): \WP_REST_Response {
+		$enabled = ArchiveTranslator::isEnabled();
+		$targets = Options::targetLangs();
+		$items   = array();
+		if ( $enabled ) {
+			foreach ( ArchiveTranslator::enumerate() as $arc ) {
+				$coverage   = array();
+				$indexable  = array();
+				$allPass    = true;
+				foreach ( $targets as $lc ) {
+					$pct             = BundleStore::getCoverage( $lc, (int) $arc['key'] );
+					$coverage[ $lc ] = $pct;
+					$okIdx           = ArchiveTranslator::isArchiveIndexable( $lc, (int) $arc['key'] );
+					$indexable[ $lc ] = $okIdx;
+					if ( ! $okIdx ) {
+						$allPass = false;
+					}
+				}
+				$items[] = array(
+					'key'       => (int) $arc['key'],
+					'url'       => (string) $arc['url'],
+					'label'     => (string) $arc['label'],
+					'kind'      => (string) $arc['kind'],
+					'coverage'  => $coverage,
+					'indexable' => $indexable,
+					'complete'  => $allPass,
+				);
+			}
+		}
+		return new \WP_REST_Response(
+			array(
+				'ok'                  => true,
+				'enabled'             => $enabled,
+				'taxonomies'          => $enabled ? ArchiveTranslator::archiveTaxonomies() : array(),
+				'cpt_types'           => $enabled ? ArchiveTranslator::cptTypes() : array(),
+				'indexation_gate_pct' => (int) Options::get( 'indexation_gate_pct', 95 ),
+				'target_langs'        => $targets,
+				'items'               => $items,
+			),
+			200
+		);
+	}
+
+	/**
+	 * 10e) POST `/archives/scan` (v1.5.3): Scan + translate archive views within a wall-clock budget.
+	 * Body: `{ langs?: string[], budget?: 0..300 seconds (default 45), force?: bool }`.
+	 * Returns partial stats + `remaining` count so callers can re-invoke until drained.
+	 */
+	public static function postArchivesScan( \WP_REST_Request $request ): \WP_REST_Response {
+		$data   = (array) $request->get_json_params();
+		if ( empty( $data ) ) {
+			$data = (array) $request->get_body_params();
+		}
+		$langs  = isset( $data['langs'] ) && is_array( $data['langs'] ) ? array_map( 'strval', $data['langs'] ) : array();
+		$budget = isset( $data['budget'] ) ? max( 0, min( 300, (int) $data['budget'] ) ) : 45;
+		$force  = ! empty( $data['force'] );
+		$res    = ArchiveTranslator::scanAll( $langs, $budget, $force );
 		return new \WP_REST_Response( $res, ! empty( $res['ok'] ) ? 200 : 400 );
 	}
 

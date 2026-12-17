@@ -2,6 +2,22 @@
 
 All notable changes to **EvolutionTranslate** are documented in this file.
 
+## [1.5.3] - 2026-12-17
+
+### Added (Archive Translation & Indexation Channel)
+- **Archive Channel Core (`ArchiveTranslator`, new class)**:
+  - Opt-in `translate_archives` switch (default OFF — upgrading sites keep today's behavior exactly). Archives already RENDER translated today (the `/<lang>/` output buffer + `global.php` dictionary cover any segment translated elsewhere, e.g. post card titles); the missing piece was a scan entry for archive-only content. The channel scans the FULL rendered archive HTML via `DomExtractor::extractBundle( 0, $url, ..., write_coverage=false )` — term name, term description, archive template copy (hero/benefits/spec tables), Yoast/RankMath archive title/meta, JSON-LD — so whole-page extraction covers every archive string by design.
+  - Dirty segments are translated through the shared `LlmClient::translateUnits` engine (integrity gate + repair + multi-lang chunking included) and persisted into the `post_id=0` global dictionary via `BundleStore::saveSegments()` with human-lock protection; rendering needs ZERO changes.
+  - Per-archive indexability is tracked under NEGATIVE `coverage.php` keys — `-(term_id)` for term archives, a reserved `crc32` range beyond `-100000000` for CPT archives — skipped by `BundleStore::stats()` telemetry by design. A key that was never written means "never scanned" and stays gated even when `indexation_gate_pct` is 0 (stricter than `BundleStore::isIndexable()` on purpose).
+  - Scope: public taxonomies (default, manual whitelist via `archive_taxonomies`; `post_format` & friends always blocked) + public CPT post-type archives. Author/date/search/404 are never archive-translation targets.
+  - Triggers: Admin Mode B one-click scan button (45 s budget per click, resumable via `remaining` counter), `GET /archives` + `POST /archives/scan` REST endpoints (same 5-layer auth), `wp evot scan-archives [--force]` (unbounded), and deferred `edited_term_taxonomy` / `created_term` rescan via a 30 s single cron event (never blocks term editing).
+- **SEO Gate Unlock for Scanned Archives (`SeoHead`)**:
+  - `isCurrentRequestGated()` now resolves eligible archive views by their negative coverage key instead of unconditional `noindex`: never-scanned archives keep the strict `noindex, follow` gate (search/404/author/date still always gated), gate-passing archives unlock automatically across WP core / Rank Math / Yoast robots filters.
+  - The hreflang matrix is archive-aware: the current view's per-target indexability reads `currentIndexableForLang()` (negative keys on archives, singular coverage otherwise), so gate-passing archives emit their hreflang cluster and gated ones never do.
+  - Sitemap integration: `tagSitemapEntry()` now tags `term` entries (`_evot_id` + `_evot_tax`); `appendRankMathMultilangUrls()` (Rank Math + Yoast wire-compatible) injects localized `<url>` blocks for whitelisted, gate-passing term archives while `user`/unknown types remain strictly skipped; the standalone `/?evot_sitemap=1` sitemap emits archive URLs under the same gate.
+- **Switcher Consistency (`FrontendSwitcher`)**: the language switcher's `rel="nofollow"` decision on archive views now reads the archive-aware `SeoHead::currentIndexableForLang()` instead of inheriting the homepage `postId=0` coverage.
+- **Regression Coverage**: portable suite expanded to **858 assertions** — negative-key identity & collision ranges, options sanitize, whitelist resolution, enumeration, scanOne failure path, scanOne end-to-end (mock loopback HTML + mock LLM → 100% negative-key coverage → global-dictionary render), gate unlock/locked on term + CPT views, feature-off behavior, hreflang matrix, sitemap term injection (passed / never-scanned / off-whitelist / `user`), and deferred rescan hook recording.
+
 ## [1.5.2] - 2026-12-16
 
 ### Improved (Zero-Anxiety Queue Transparency & 301/302 Redirect Recognition)
