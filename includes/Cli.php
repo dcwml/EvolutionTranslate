@@ -312,19 +312,27 @@ final class Cli extends \WP_CLI_Command {
 	 *
 	 * ## OPTIONS
 	 *
+	 * [--lang=<codes>]
+	 * : Comma-separated target language subset (default: all active target languages).
+	 *
 	 * [--force]
 	 * : Rescan archives even when every target language already passes the indexation gate.
 	 *
 	 * ## EXAMPLES
 	 *
 	 *     wp evot scan-archives
+	 *     wp evot scan-archives --lang=ja,ko
 	 *     wp evot scan-archives --force
 	 *
 	 * @subcommand scan-archives
 	 */
 	public function scan_archives( array $args, array $assoc_args ): void {
 		$force = isset( $assoc_args['force'] );
-		$res   = ArchiveTranslator::scanAll( array(), 0, $force );
+		$langs = array();
+		if ( ! empty( $assoc_args['lang'] ) ) {
+			$langs = preg_split( '/[\s,]+/', (string) $assoc_args['lang'], -1, PREG_SPLIT_NO_EMPTY );
+		}
+		$res = ArchiveTranslator::scanAll( $langs, 0, $force );
 		if ( empty( $res['ok'] ) ) {
 			\WP_CLI::error( (string) ( $res['message'] ?? 'Archive scan failed.' ) );
 			return;
