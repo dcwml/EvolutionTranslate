@@ -47,12 +47,40 @@ final class ArchiveTranslator {
 	const RESCAN_HOOK = 'evot_archive_rescan';
 
 	/**
+	 * Cron hook for the unattended "auto translate all archives" continuation chain (v1.5.3):
+	 * each tick runs one `scanAll` leg and re-schedules itself while archives remain below the gate.
+	 */
+	const AUTO_HOOK = 'evot_archive_auto_tick';
+
+	/**
+	 * Option key holding the auto-run marker (`langs`, `force`, `started_at`, `rounds`, `deadline`,
+	 * `stall_since`, `last_note`, and `finished_at` once the chain ends). Survives cache flushes.
+	 */
+	const AUTO_OPT = 'evot_archive_auto';
+
+	/** Wall-clock budget of ONE auto leg (cron context — no HTTP timeout pressure). */
+	const AUTO_LEG_BUDGET = 120;
+
+	/** Delay between auto legs in seconds. */
+	const AUTO_TICK_DELAY = 60;
+
+	/** Hard cap on total auto legs (guards against archives that never reach the gate). */
+	const AUTO_MAX_ROUNDS = 50;
+
+	/** Total wall-clock fuse for one auto run (6 hours). */
+	const AUTO_MAX_AGE = 21600;
+
+	/** Give up after the translation queue has been holding the lock for this long (30 min). */
+	const AUTO_STALL_LIMIT = 1800;
+
+	/**
 	 * Register save hooks (deferred rescan via single cron event; never blocks term editing).
 	 */
 	public static function boot(): void {
 		add_action( 'edited_term_taxonomy', array( __CLASS__, 'onTermSaved' ), 20, 2 );
 		add_action( 'created_term', array( __CLASS__, 'onTermCreated' ), 20, 3 );
 		add_action( self::RESCAN_HOOK, array( __CLASS__, 'onRescanEvent' ), 10, 2 );
+		add_action( self::AUTO_HOOK, array( __CLASS__, 'autoTick' ) );
 	}
 
 	/**
@@ -566,6 +594,199 @@ final class ArchiveTranslator {
 		$out['remaining_langs'] = $remaining;
 		$out['ok']              = true;
 		return $out;
+	}
+
+	/* ---------------------------------------------------------------------------------------------
+	 * Unattended "auto translate all" continuation chain (WP-Cron single events)
+	 * ------------------------------------------------------------------------------------------- */
+
+	/**
+	 * Start (or resume reporting for) the unattended auto run: writes the marker, runs the first
+	 * `scanAll` leg immediately, and re-schedules `AUTO_HOOK` while archives remain below the gate.
+	 * A marker that is still active makes repeated triggers no-ops; a finished marker is replaced.
+	 *
+	 * @param array<int,string> $langs Target language subset (empty = all active target langs).
+	 * @param bool              $force Rescan even when every target lang already passes the gate.
+	 * @return array<string,mixed>
+	 */
+	public static function autoStart( array $langs = array(), bool $force = false ): array {
+		if ( ! self::isEnabled() ) {
+			return array( 'ok' => false, 'message' => '归档页通道未启用，请先在后台勾选「启用归档页通道」并保存。' );
+		}
+		if ( ! LlmClient::isConfigured() ) {
+			return array( 'ok' => false, 'message' => 'LLM API Key 未配置；自动推进需要站内已配置模型（模式 B 卡片）。' );
+		}
+		$existing = self::autoMarkerGet();
+		if ( is_array( $existing ) && empty( $existing['finished_at'] ) ) {
+			return array(
+				'ok'              => true,
+				'auto'            => true,
+				'already_running' => true,
+				'state'           => $existing,
+				'message'         => sprintf( '自动推进已在进行中（第 %d 轮），无需重复启动；可随时在后台停止。', (int) ( $existing['rounds'] ?? 0 ) ),
+			);
+		}
+		$targets = empty( $langs ) ? Options::targetLangs() : self::cleanLangs( $langs );
+		if ( empty( $targets ) ) {
+			return array( 'ok' => false, 'message' => '未启用任何目标语种，请先在「语种与前端切换器」勾选目标语言。' );
+		}
+		$marker = array(
+			'langs'       => $targets,
+			'force'       => $force,
+			'started_at'  => time(),
+			'rounds'      => 0,
+			'deadline'    => time() + self::AUTO_MAX_AGE,
+			'stall_since' => 0,
+			'last_note'   => '已启动自动推进。',
+		);
+		self::autoMarkerSet( $marker );
+		$leg = self::autoRunLeg();
+		return array(
+			'ok'              => true,
+			'auto'            => true,
+			'already_running' => false,
+			'state'           => self::autoMarkerGet(),
+			'leg'             => $leg,
+			'message'         => isset( $leg['message'] ) ? (string) $leg['message'] : '自动推进已启动，后台将按轮次推进到全部达标。',
+		);
+	}
+
+	/**
+	 * Cron tick handler: run one auto leg, then re-arm or finish. Reads all parameters from the
+	 * marker so the chain survives across processes without request context.
+	 */
+	public static function autoTick(): void {
+		$marker = self::autoMarkerGet();
+		if ( ! is_array( $marker ) || ! empty( $marker['finished_at'] ) ) {
+			return;
+		}
+		self::autoRunLeg();
+	}
+
+	/**
+	 * Run ONE auto leg with stall/caps handling. Never throws; failures are retried by re-arming
+	 * until the round/time caps hit.
+	 *
+	 * @return array<string,mixed>
+	 */
+	private static function autoRunLeg(): array {
+		$marker = self::autoMarkerGet();
+		if ( ! is_array( $marker ) || ! empty( $marker['finished_at'] ) ) {
+			return array( 'ok' => false, 'message' => '自动推进标记不存在或已结束。' );
+		}
+
+		// 1) Stall guard: the shared translation queue lock is held (post pipeline running) —
+		//    defer politely instead of burning a leg; give up after the stall limit.
+		if ( function_exists( 'get_transient' ) && get_transient( 'evot_queue_lock' ) ) {
+			$stallSince = (int) ( $marker['stall_since'] ?? 0 );
+			if ( $stallSince <= 0 ) {
+				$marker['stall_since'] = time();
+				self::autoMarkerSet( $marker );
+			} elseif ( ( time() - $stallSince ) > self::AUTO_STALL_LIMIT ) {
+				self::autoFinish( '推进停滞（翻译队列长期占用，超过 30 分钟），已自动停止；可稍后重新启动。' );
+				return array( 'ok' => false, 'stopped' => 'stall', 'message' => (string) self::autoMarkerGet()['last_note'] );
+			}
+			self::autoScheduleNext();
+			return array( 'ok' => true, 'deferred' => 'queue_busy', 'message' => '翻译队列正被占用，自动推进已延后重试。' );
+		}
+
+		// 2) One productive leg (scanAll acquires/releases the queue lock itself).
+		$res             = self::scanAll( (array) ( $marker['langs'] ?? array() ), self::AUTO_LEG_BUDGET, ! empty( $marker['force'] ) );
+		$marker['rounds'] = (int) ( $marker['rounds'] ?? 0 ) + 1;
+		$marker['stall_since'] = 0;
+		$remaining       = (int) ( $res['remaining'] ?? 0 );
+		if ( ! empty( $res['ok'] ) ) {
+			$marker['last_note'] = sprintf( '已推进 %d 轮，剩余 %d 个归档待达标。', (int) $marker['rounds'], $remaining );
+		} else {
+			// e.g. lock raced between the check and scanAll's own acquire, or LLM hiccup — retry next tick.
+			$marker['last_note'] = (string) ( ! empty( $res['message'] ) ? $res['message'] : '本轮推进未完成，将自动重试。' );
+			$remaining = max( 1, $remaining );
+		}
+		self::autoMarkerSet( $marker );
+
+		// 3) Re-arm or finish (round cap + wall-clock fuse).
+		if ( $remaining > 0 && (int) $marker['rounds'] < self::AUTO_MAX_ROUNDS && time() < (int) $marker['deadline'] ) {
+			self::autoScheduleNext();
+			return array( 'ok' => true, 'remaining' => $remaining, 'rounds' => (int) $marker['rounds'], 'finished' => false, 'message' => (string) $marker['last_note'] );
+		}
+		self::autoFinish(
+			$remaining > 0
+				? sprintf( '已达轮数/时间上限，自动推进停止（剩余 %d 个归档未达标）；可稍后重新启动继续。', $remaining )
+				: '全部归档已推进完毕，自动推进结束。'
+		);
+		return array( 'ok' => true, 'remaining' => $remaining, 'rounds' => (int) $marker['rounds'], 'finished' => true, 'message' => (string) self::autoMarkerGet()['last_note'] );
+	}
+
+	/**
+	 * Cancel the auto chain: delete the marker and clear any pending cron event.
+	 */
+	public static function autoCancel(): bool {
+		$had = is_array( self::autoMarkerGet() );
+		if ( function_exists( 'wp_clear_scheduled_hook' ) ) {
+			wp_clear_scheduled_hook( self::AUTO_HOOK );
+		}
+		self::autoMarkerDelete();
+		return $had;
+	}
+
+	/**
+	 * Current auto-run marker (`null` when never started / cancelled; `finished_at` set once ended).
+	 *
+	 * @return array<string,mixed>|null
+	 */
+	public static function autoState() {
+		$marker = self::autoMarkerGet();
+		return is_array( $marker ) ? $marker : null;
+	}
+
+	/**
+	 * Mark the chain finished: keep the marker (so the UI can show the final note) but flag it with
+	 * `finished_at` so new starts may replace it.
+	 *
+	 * @param string $note Final human-readable note.
+	 */
+	private static function autoFinish( string $note ): void {
+		$marker            = self::autoMarkerGet();
+		$marker            = is_array( $marker ) ? $marker : array();
+		$marker['finished_at'] = time();
+		$marker['last_note']   = $note;
+		self::autoMarkerSet( $marker );
+		if ( function_exists( 'wp_clear_scheduled_hook' ) ) {
+			wp_clear_scheduled_hook( self::AUTO_HOOK );
+		}
+	}
+
+	/**
+	 * Schedule the next auto tick (best effort: silently skips when WP-Cron is unavailable).
+	 */
+	private static function autoScheduleNext(): void {
+		if ( function_exists( 'wp_schedule_single_event' ) ) {
+			wp_schedule_single_event( time() + self::AUTO_TICK_DELAY, self::AUTO_HOOK );
+		}
+	}
+
+	/**
+	 * @return array<string,mixed>|null
+	 */
+	private static function autoMarkerGet() {
+		$raw = function_exists( 'get_option' ) ? get_option( self::AUTO_OPT, null ) : null;
+		return is_array( $raw ) ? $raw : null;
+	}
+
+	private static function autoMarkerSet( array $marker ): void {
+		if ( function_exists( 'update_option' ) ) {
+			update_option( self::AUTO_OPT, $marker, false );
+		}
+	}
+
+	private static function autoMarkerDelete(): void {
+		if ( function_exists( 'delete_option' ) ) {
+			delete_option( self::AUTO_OPT );
+			return;
+		}
+		if ( function_exists( 'update_option' ) ) {
+			update_option( self::AUTO_OPT, null, false );
+		}
 	}
 
 	/* ---------------------------------------------------------------------------------------------

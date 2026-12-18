@@ -1468,7 +1468,9 @@ final class Admin {
 										<p class="evos-hint">首次保存即固化为当前清单——此后站点新注册的分类法不再自动加入，需在此手动补一行。</p>
 									</div>
 									<div class="evos-btn-row evos-mt-10">
+										<button type="button" class="evos-btn evos-btn--pri" id="evotBtnAutoArchives">自动全部翻译（后台推进）</button>
 										<button type="button" class="evos-btn evos-btn--sec" id="evotBtnScanArchives">扫描并翻译归档页</button>
+										<button type="button" class="evos-btn evos-btn--sec" id="evotBtnAutoArchivesStop" hidden>停止自动推进</button>
 										<span class="evos-hint" id="evotScanArchivesHint"></span>
 									</div>
 

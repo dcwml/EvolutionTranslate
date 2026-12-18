@@ -721,7 +721,7 @@
             toast(res.message || '归档扫描完成');
             if (hint) {
               hint.textContent = (res.remaining > 0)
-                ? '本轮时间预算用尽，剩余 ' + res.remaining + ' 个归档待推进——再次点击继续。'
+                ? '本轮时间预算用尽，剩余 ' + res.remaining + ' 个归档待推进——再次点击继续，或改用「自动全部翻译」。'
                 : '全部归档已推进完毕。';
             }
           } else {
@@ -730,6 +730,74 @@
         }).catch(function () {
           btnArchScan.disabled = false;
           toast('归档扫描请求失败，请检查网络连接或浏览器控制台');
+        });
+      });
+    }
+
+    // v1.5.3 unattended auto chain: start once on the server (WP-Cron keeps advancing), poll for progress.
+    var btnArchAuto = document.getElementById('evotBtnAutoArchives');
+    var btnArchAutoStop = document.getElementById('evotBtnAutoArchivesStop');
+    var archAutoPolling = false;
+    function archAutoStopPolling(msg) {
+      archAutoPolling = false;
+      if (btnArchAutoStop) btnArchAutoStop.hidden = true;
+      if (btnArchAuto) btnArchAuto.disabled = false;
+      var hint = document.getElementById('evotScanArchivesHint');
+      if (hint && msg) hint.textContent = msg;
+    }
+    function archAutoPoll() {
+      if (!archAutoPolling) return;
+      api('/archives', 'GET').then(function (res) {
+        if (!archAutoPolling) return;
+        var auto = (res && res.auto) || null;
+        var hint = document.getElementById('evotScanArchivesHint');
+        if (!auto || auto.finished_at) {
+          archAutoStopPolling((auto && auto.last_note) ? auto.last_note : '自动推进已结束。');
+          toast((auto && auto.last_note) ? auto.last_note : '自动推进已结束');
+          return;
+        }
+        var total = (res && res.items && res.items.length) || 0;
+        var rem = (typeof res.remaining === 'number') ? res.remaining : 0;
+        if (hint) hint.textContent = '自动推进中：第 ' + (auto.rounds || 0) + ' 轮 · 剩余 ' + rem + '/' + total + ' 个归档待达标（后台运行，可关闭本页）';
+        setTimeout(archAutoPoll, 12000);
+      }).catch(function () {
+        if (!archAutoPolling) return;
+        setTimeout(archAutoPoll, 20000);
+      });
+    }
+    if (btnArchAuto) {
+      btnArchAuto.addEventListener('click', function () {
+        btnArchAuto.disabled = true;
+        var hint = document.getElementById('evotScanArchivesHint');
+        if (hint) hint.textContent = '正在启动自动推进（第一轮立即执行）...';
+        api('/archives/scan', 'POST', { auto: 1 }).then(function (res) {
+          if (res && res.ok) {
+            if (btnArchAutoStop) btnArchAutoStop.hidden = false;
+            archAutoPolling = true;
+            toast(res.message || '自动推进已启动');
+            if (hint) hint.textContent = res.message || '自动推进已启动';
+            archAutoPoll();
+          } else {
+            btnArchAuto.disabled = false;
+            toast((res && res.message) ? res.message : '自动推进启动失败');
+            if (hint) hint.textContent = '';
+          }
+        }).catch(function () {
+          btnArchAuto.disabled = false;
+          toast('自动推进请求失败，请检查网络连接或浏览器控制台');
+        });
+      });
+    }
+    if (btnArchAutoStop) {
+      btnArchAutoStop.addEventListener('click', function () {
+        btnArchAutoStop.disabled = true;
+        api('/archives/scan', 'POST', { cancel: 1 }).then(function (res) {
+          btnArchAutoStop.disabled = false;
+          archAutoStopPolling((res && res.message) ? res.message : '自动推进已停止。');
+          toast((res && res.message) ? res.message : '自动推进已停止');
+        }).catch(function () {
+          btnArchAutoStop.disabled = false;
+          toast('停止请求失败，请重试');
         });
       });
     }

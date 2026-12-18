@@ -990,10 +990,24 @@ $mockDb = new class() {
 			}
 			return $out;
 		}
+		if ( false !== strpos( $sql, 'evot_segments' ) && false !== strpos( $sql, 'GROUP BY lang, status' ) ) {
+			$agg = array();
+			foreach ( $this->segments as $s ) {
+				$k = (string) $s['lang'] . '|' . (int) ( $s['status'] ?? 1 );
+				$agg[ $k ] = isset( $agg[ $k ] ) ? $agg[ $k ] + 1 : 1;
+			}
+			$out = array();
+			foreach ( $agg as $k => $c ) {
+				list( $lg, $stt ) = explode( '|', $k );
+				$out[] = array( 'lang' => $lg, 'status' => (int) $stt, 'c' => $c );
+			}
+			return $out;
+		}
 		if ( false !== strpos( $sql, 'evot_segments' ) ) {
 			$out = array();
+			$langFilter = isset( $args[0] ) ? (string) $args[0] : '';
 			foreach ( $this->segments as $s ) {
-				if ( $s['lang'] !== $args[0] ) {
+				if ( '' !== $langFilter && $s['lang'] !== $langFilter ) {
 					continue;
 				}
 				if ( false !== strpos( $sql, 'seg_hash IN' ) ) {
@@ -3858,6 +3872,106 @@ evot_assert( $posCount > 0, 'es coverage map holds non-negative page keys before
 $esStats = BundleStore::stats()['languages']['es'] ?? array();
 evot_assert( $posCount === (int) ( $esStats['tracked_pages'] ?? -1 ), 'stats tracked_pages excludes archive negative coverage keys' );
 evot_assert( round( $posSum / $posCount, 1 ) === (float) ( $esStats['avg_coverage'] ?? -1.0 ), 'stats avg_coverage denominator excludes archive negative coverage keys' );
+
+// 34k. Unattended auto chain: finish-in-one-leg when all complete; partial archive keeps the chain
+// alive with one cron event per tick; duplicate start is a no-op; lock-busy defers; deadline and
+// round caps stop the chain; cancel clears marker + scheduled events.
+$countAutoEvents = static function (): int {
+	$n = 0;
+	foreach ( (array) $GLOBALS['_evot_mock_cron'] as $ev ) {
+		if ( (string) ( $ev['hook'] ?? '' ) === ArchiveTranslator::AUTO_HOOK ) {
+			++$n;
+		}
+	}
+	return $n;
+};
+ArchiveTranslator::autoCancel();
+evot_assert( null === ArchiveTranslator::autoState(), 'No auto marker before the first start' );
+
+// (k1) All archives already complete -> first leg finishes, marker kept with finished_at, zero cron events.
+$GLOBALS['_evot_mock_cron'] = array();
+$s1 = ArchiveTranslator::autoStart( array( 'es' ), false );
+evot_assert( ! empty( $s1['ok'] ) && ! empty( $s1['leg']['finished'] ), 'Auto start with all-complete archives finishes in the first leg' );
+$s1State = ArchiveTranslator::autoState();
+evot_assert( is_array( $s1State ) && ! empty( $s1State['finished_at'] ), 'Finished auto run keeps a finished_at marker for UI' );
+evot_assert( 0 === $countAutoEvents(), 'Finished first leg schedules no cron events' );
+
+// (k2) Partial archive -> chain stays alive: rounds=1, exactly one re-arm event, no finished_at.
+$GLOBALS['_evot_mock_terms'][]     = (object) array( 'term_id' => 7, 'name' => 'Partial', 'taxonomy' => 'category' );
+$GLOBALS['_evot_mock_term_links'][7] = 'https://example.com/category/partial/';
+$partialHtml = '<!doctype html><html><head><title>Partial Archive</title></head><body><h1>Partial Heading</h1><p>Untranslated tail sentence.</p></body></html>';
+$GLOBALS['_evot_mock_http_body']  = $partialHtml;
+$GLOBALS['_evot_mock_llm_payload'] = array( BundleStore::hash( 'Partial Archive' ) => '部分アーカイブ' );
+$GLOBALS['_evot_mock_cron'] = array();
+$s2 = ArchiveTranslator::autoStart( array( 'es' ), false );
+$s2State = ArchiveTranslator::autoState();
+evot_assert( ! empty( $s2['ok'] ) && empty( $s2['already_running'] ), 'Auto start with a partial archive begins a new chain' );
+evot_assert( is_array( $s2State ) && 1 === (int) $s2State['rounds'] && empty( $s2State['finished_at'] ), 'First productive leg records round 1 and stays active' );
+evot_assert( 1 === $countAutoEvents(), 'Active chain re-arms exactly one cron event' );
+
+// (k3) Duplicate start is a no-op (no extra legs, no extra events).
+$cronBefore = count( $GLOBALS['_evot_mock_cron'] );
+$s3 = ArchiveTranslator::autoStart( array( 'es' ), false );
+evot_assert( ! empty( $s3['ok'] ) && ! empty( $s3['already_running'] ), 'Duplicate auto start is reported as already running' );
+evot_assert( count( $GLOBALS['_evot_mock_cron'] ) === $cronBefore, 'Duplicate start schedules nothing new' );
+
+// (k4) Each cron tick advances one leg and re-arms exactly once.
+$GLOBALS['_evot_mock_cron'] = array();
+ArchiveTranslator::autoTick();
+$s4State = ArchiveTranslator::autoState();
+evot_assert( is_array( $s4State ) && 2 === (int) $s4State['rounds'] && 1 === $countAutoEvents(), 'Cron tick runs one leg (rounds=2) and re-arms exactly one event' );
+
+// (k5) Queue lock held -> tick defers without burning a leg (rounds unchanged, stall timer starts).
+set_transient( 'evot_queue_lock', 1, 120 );
+$GLOBALS['_evot_mock_cron'] = array();
+ArchiveTranslator::autoTick();
+$s5State = ArchiveTranslator::autoState();
+evot_assert( is_array( $s5State ) && 2 === (int) $s5State['rounds'] && (int) $s5State['stall_since'] > 0 && 1 === $countAutoEvents(), 'Busy queue lock defers the tick (rounds unchanged, stall timer armed, one re-arm)' );
+delete_transient( 'evot_queue_lock' );
+
+// (k6) Deadline fuse: an already-expired marker still completes its leg, then stops with no re-arm.
+update_option(
+	ArchiveTranslator::AUTO_OPT,
+	array(
+		'langs'       => array( 'es' ),
+		'force'       => false,
+		'started_at'  => time() - 7200,
+		'rounds'      => 1,
+		'deadline'    => time() - 10,
+		'stall_since' => 0,
+		'last_note'   => '',
+	),
+	false
+);
+$GLOBALS['_evot_mock_cron'] = array();
+ArchiveTranslator::autoTick();
+$s6State = ArchiveTranslator::autoState();
+evot_assert( is_array( $s6State ) && ! empty( $s6State['finished_at'] ) && 0 === $countAutoEvents(), 'Expired deadline stops the chain after the current leg (no re-arm)' );
+
+// (k7) Round cap: rounds=50 with a partial archive -> leg 51 runs, cap hits, chain stops.
+update_option(
+	ArchiveTranslator::AUTO_OPT,
+	array(
+		'langs'       => array( 'es' ),
+		'force'       => false,
+		'started_at'  => time() - 60,
+		'rounds'      => ArchiveTranslator::AUTO_MAX_ROUNDS,
+		'deadline'    => time() + 3600,
+		'stall_since' => 0,
+		'last_note'   => '',
+	),
+	false
+);
+$GLOBALS['_evot_mock_cron'] = array();
+ArchiveTranslator::autoTick();
+$s7State = ArchiveTranslator::autoState();
+evot_assert( is_array( $s7State ) && ! empty( $s7State['finished_at'] ) && 0 === $countAutoEvents(), 'Round cap stops the chain (no re-arm past max rounds)' );
+
+// (k8) Cancel clears both the marker and any scheduled events.
+wp_schedule_single_event( time() + 60, ArchiveTranslator::AUTO_HOOK );
+wp_schedule_single_event( time() + 120, ArchiveTranslator::AUTO_HOOK );
+$cancelled = ArchiveTranslator::autoCancel();
+evot_assert( true === $cancelled && null === ArchiveTranslator::autoState() && 0 === $countAutoEvents(), 'Cancel removes the marker and all scheduled auto events' );
 
 // Restore default-off state for the remainder of the suite.
 Options::patch( array( 'translate_archives' => 0, 'archive_taxonomies' => array() ) );

@@ -1517,11 +1517,13 @@ final class Rest {
 	/**
 	 * 10d) GET `/archives` (v1.5.3): List every translatable archive view with per-language coverage
 	 * and gate status (negative coverage keys). Empty list when `translate_archives` is off.
+	 * Also reports the live `remaining` count and the unattended auto-run marker (`auto`).
 	 */
 	public static function getArchives( \WP_REST_Request $request ): \WP_REST_Response {
-		$enabled = ArchiveTranslator::isEnabled();
-		$targets = Options::targetLangs();
-		$items   = array();
+		$enabled   = ArchiveTranslator::isEnabled();
+		$targets   = Options::targetLangs();
+		$items     = array();
+		$remaining = 0;
 		if ( $enabled ) {
 			foreach ( ArchiveTranslator::enumerate() as $arc ) {
 				$coverage   = array();
@@ -1535,6 +1537,9 @@ final class Rest {
 					if ( ! $okIdx ) {
 						$allPass = false;
 					}
+				}
+				if ( ! $allPass ) {
+					++$remaining;
 				}
 				$items[] = array(
 					'key'       => (int) $arc['key'],
@@ -1556,6 +1561,8 @@ final class Rest {
 				'indexation_gate_pct' => (int) Options::get( 'indexation_gate_pct', 95 ),
 				'target_langs'        => $targets,
 				'items'               => $items,
+				'remaining'           => $remaining,
+				'auto'                => ArchiveTranslator::autoState(),
 			),
 			200
 		);
@@ -1563,8 +1570,10 @@ final class Rest {
 
 	/**
 	 * 10e) POST `/archives/scan` (v1.5.3): Scan + translate archive views within a wall-clock budget.
-	 * Body: `{ langs?: string[], budget?: 0..300 seconds (default 45), force?: bool }`.
-	 * Returns partial stats + `remaining` count so callers can re-invoke until drained.
+	 * Body: `{ langs?: string[], budget?: 0..300 seconds (default 45), force?: bool,
+	 *         auto?: bool (start the unattended WP-Cron continuation chain),
+	 *         cancel?: bool (stop an active auto chain) }`.
+	 * Manual mode returns partial stats + `remaining` so callers can re-invoke until drained.
 	 */
 	public static function postArchivesScan( \WP_REST_Request $request ): \WP_REST_Response {
 		$data   = (array) $request->get_json_params();
@@ -1572,8 +1581,23 @@ final class Rest {
 			$data = (array) $request->get_body_params();
 		}
 		$langs  = isset( $data['langs'] ) && is_array( $data['langs'] ) ? array_map( 'strval', $data['langs'] ) : array();
-		$budget = isset( $data['budget'] ) ? max( 0, min( 300, (int) $data['budget'] ) ) : 45;
 		$force  = ! empty( $data['force'] );
+		if ( ! empty( $data['cancel'] ) ) {
+			$had = ArchiveTranslator::autoCancel();
+			return new \WP_REST_Response(
+				array(
+					'ok'       => true,
+					'cancelled' => $had,
+					'message'  => $had ? '自动推进已停止（已完成的部分保留）。' : '当前没有进行中的自动推进。',
+				),
+				200
+			);
+		}
+		if ( ! empty( $data['auto'] ) ) {
+			$res = ArchiveTranslator::autoStart( $langs, $force );
+			return new \WP_REST_Response( $res, ! empty( $res['ok'] ) ? 200 : 400 );
+		}
+		$budget = isset( $data['budget'] ) ? max( 0, min( 300, (int) $data['budget'] ) ) : 45;
 		$res    = ArchiveTranslator::scanAll( $langs, $budget, $force );
 		return new \WP_REST_Response( $res, ! empty( $res['ok'] ) ? 200 : 400 );
 	}
