@@ -3843,6 +3843,22 @@ $GLOBALS['_evot_mock_cron'] = array();
 ArchiveTranslator::onTermSaved( 5, 'post_tag' );
 evot_assert( empty( $GLOBALS['_evot_mock_cron'] ), 'Off-whitelist taxonomy term save schedules nothing' );
 
+// 34j. Dashboard stats invariant: archive negative coverage keys (written by 34f/34g) are excluded from
+// tracked_pages AND from the avg_coverage denominator — the v1.5.2 avg metric stays page-scoped.
+$covEs    = BundleStore::loadCoverageMap( 'es' );
+$posSum   = 0.0;
+$posCount = 0;
+foreach ( $covEs as $k => $pct ) {
+	if ( (int) $k >= 0 ) {
+		++$posCount;
+		$posSum += (float) $pct;
+	}
+}
+evot_assert( $posCount > 0, 'es coverage map holds non-negative page keys before stats assertions' );
+$esStats = BundleStore::stats()['languages']['es'] ?? array();
+evot_assert( $posCount === (int) ( $esStats['tracked_pages'] ?? -1 ), 'stats tracked_pages excludes archive negative coverage keys' );
+evot_assert( round( $posSum / $posCount, 1 ) === (float) ( $esStats['avg_coverage'] ?? -1.0 ), 'stats avg_coverage denominator excludes archive negative coverage keys' );
+
 // Restore default-off state for the remainder of the suite.
 Options::patch( array( 'translate_archives' => 0, 'archive_taxonomies' => array() ) );
 

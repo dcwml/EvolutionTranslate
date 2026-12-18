@@ -4,6 +4,9 @@ All notable changes to **EvolutionTranslate** are documented in this file.
 
 ## [1.5.3] - 2026-12-17
 
+### Fixed (Dashboard Stats Integrity)
+- **Archive keys excluded from every page metric (`BundleStore`)**: `stats()` counted v1.5.3 archive negative coverage keys in `tracked_pages` and the `avg_coverage` denominator while skipping them in the numerator sum (and in `indexed_pages`/`guarded_pages`) — the Dashboard 平均完稿进度 ring would have been artificially depressed after the first archive scan (e.g. 100 pages at 100% + 50 archives at 100% would have displayed 66.7%). Negative keys are now skipped for ALL page metrics: the ring and per-language table stay page-scoped exactly as pre-v1.5.3, and archive telemetry lives in `ArchiveTranslator` / `GET /archives`.
+
 ### Added (Archive Translation & Indexation Channel)
 - **Archive Channel Core (`ArchiveTranslator`, new class)**:
   - Opt-in `translate_archives` switch (default OFF — upgrading sites keep today's behavior exactly). Archives already RENDER translated today (the `/<lang>/` output buffer + `global.php` dictionary cover any segment translated elsewhere, e.g. post card titles); the missing piece was a scan entry for archive-only content. The channel scans the FULL rendered archive HTML via `DomExtractor::extractBundle( 0, $url, ..., write_coverage=false )` — term name, term description, archive template copy (hero/benefits/spec tables), Yoast/RankMath archive title/meta, JSON-LD — so whole-page extraction covers every archive string by design.
@@ -16,7 +19,7 @@ All notable changes to **EvolutionTranslate** are documented in this file.
   - The hreflang matrix is archive-aware: the current view's per-target indexability reads `currentIndexableForLang()` (negative keys on archives, singular coverage otherwise), so gate-passing archives emit their hreflang cluster and gated ones never do.
   - Sitemap integration: `tagSitemapEntry()` now tags `term` entries (`_evot_id` + `_evot_tax`); `appendRankMathMultilangUrls()` (Rank Math + Yoast wire-compatible) injects localized `<url>` blocks for whitelisted, gate-passing term archives while `user`/unknown types remain strictly skipped; the standalone `/?evot_sitemap=1` sitemap emits archive URLs under the same gate.
 - **Switcher Consistency (`FrontendSwitcher`)**: the language switcher's `rel="nofollow"` decision on archive views now reads the archive-aware `SeoHead::currentIndexableForLang()` instead of inheriting the homepage `postId=0` coverage.
-- **Regression Coverage**: portable suite expanded to **860 assertions** — negative-key identity & collision ranges, options sanitize, whitelist resolution (incl. editor pre-fill mirroring stored vs auto-detected lists), enumeration, scanOne failure path, scanOne end-to-end (mock loopback HTML + mock LLM → 100% negative-key coverage → global-dictionary render), gate unlock/locked on term + CPT views, feature-off behavior, hreflang matrix, sitemap term injection (passed / never-scanned / off-whitelist / `user`), and deferred rescan hook recording.
+- **Regression Coverage**: portable suite expanded to **863 assertions** — negative-key identity & collision ranges, options sanitize, whitelist resolution (incl. editor pre-fill mirroring stored vs auto-detected lists), enumeration, scanOne failure path, scanOne end-to-end (mock loopback HTML + mock LLM → 100% negative-key coverage → global-dictionary render), gate unlock/locked on term + CPT views, feature-off behavior, hreflang matrix, sitemap term injection (passed / never-scanned / off-whitelist / `user`), deferred rescan hook recording, and the stats invariant (tracked_pages / avg_coverage denominators exclude archive negative keys).
 
 ## [1.5.2] - 2026-12-16
 

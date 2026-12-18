@@ -855,10 +855,13 @@ final class BundleStore {
 			$idxCnt  = 0;
 			$heldCnt = 0;
 			$sumPct  = 0.0;
+			$trackedCnt = 0;
 			foreach ( $covMap as $pid => $pct ) {
 				if ( (int) $pid < 0 ) {
+					// v1.5.3 archive negative keys belong to ArchiveTranslator telemetry, never to page stats.
 					continue;
 				}
+				++$trackedCnt;
 				$sumPct += (float) $pct;
 				if ( $gate <= 0 || (float) $pct >= (float) $gate ) {
 					++$idxCnt;
@@ -866,7 +869,6 @@ final class BundleStore {
 					++$heldCnt;
 				}
 			}
-			$trackedCnt   = count( $covMap );
 			$byLang[ $l ] = array(
 				'total'         => 0,
 				'locked'        => 0,
