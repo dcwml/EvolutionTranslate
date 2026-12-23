@@ -87,6 +87,10 @@ final class Options {
 			'llms_txt_multilang'      => 1,
 			'rtl_auto_fix'            => 1,
 
+			// v1.5.3 Archive (term taxonomy & CPT archive) translation & indexation channel.
+			'translate_archives'      => 0,          // 1 = scan/translate archive pages & unlock indexation via 95% gate
+			'archive_taxonomies'      => array(),    // manual taxonomy whitelist; empty = all public taxonomies (minus blocked internals)
+
 			// Legacy TRP migration hygiene (Q12).
 			'trp_import_mode'         => 'human_only', // human_only (status=2 only, rejects machine slop) | all (include status=1)
 
@@ -269,6 +273,7 @@ final class Options {
 			'wipe_on_uninstall',
 			'multi_lang_requests',
 			'prefetch_scheduled',
+			'translate_archives',
 		);
 
 		$isFormPost = ! empty( $in['_evot_form_submit'] );
@@ -392,6 +397,22 @@ final class Options {
 			$clean['auto_translate_types'] = $ptOut;
 		} elseif ( $isFormPost && isset( $in['_evot_tab_fields'] ) && is_array( $in['_evot_tab_fields'] ) && in_array( 'auto_translate_types', $in['_evot_tab_fields'], true ) ) {
 			$clean['auto_translate_types'] = array();
+		}
+
+		if ( array_key_exists( 'archive_taxonomies', $in ) ) {
+			$rawTax = is_array( $in['archive_taxonomies'] )
+				? $in['archive_taxonomies']
+				: preg_split( '/[\s,]+/', (string) $in['archive_taxonomies'], -1, PREG_SPLIT_NO_EMPTY );
+			$taxOut = array();
+			foreach ( (array) $rawTax as $tax ) {
+				$k = sanitize_key( (string) $tax );
+				if ( '' !== $k && ! in_array( $k, $taxOut, true ) ) {
+					$taxOut[] = $k;
+				}
+			}
+			$clean['archive_taxonomies'] = $taxOut;
+		} elseif ( $isFormPost && isset( $in['_evot_tab_fields'] ) && is_array( $in['_evot_tab_fields'] ) && in_array( 'archive_taxonomies', $in['_evot_tab_fields'], true ) ) {
+			$clean['archive_taxonomies'] = array();
 		}
 
 		if ( isset( $in['llm_preset'] ) && in_array( $in['llm_preset'], array( 'deepseek', 'openai', 'gemini', 'anthropic', 'custom' ), true ) ) {

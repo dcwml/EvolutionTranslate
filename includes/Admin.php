@@ -729,7 +729,7 @@ final class Admin {
 						<div class="evos-card evos-mt-14" id="evotAuditCard" data-audit-status="<?php echo esc_attr( $auStatus ); ?>">
 							<div class="evos-card__head">
 								<div>
-									<h2>全站漏翻与 data-* 属性体检中心（v1.5.2）</h2>
+									<h2>全站漏翻与 data-* 属性体检中心（v1.5.3）</h2>
 									<p class="evos-hint">插件升级后自动异步分片巡检（打开本页自动每 2 秒静默推进直至完成），仅 A 类待译页标红；B 类经外语页二次核验消误报并默认折叠展示。</p>
 								</div>
 								<span class="evos-chip" id="evotAuditStatusChip">
@@ -1371,6 +1371,8 @@ final class Admin {
 									<input type="hidden" name="<?php echo esc_attr( Options::OPT ); ?>[_evot_tab_fields][]" value="auto_translate_types" />
 									<input type="hidden" name="<?php echo esc_attr( Options::OPT ); ?>[_evot_tab_fields][]" value="multi_lang_requests" />
 									<input type="hidden" name="<?php echo esc_attr( Options::OPT ); ?>[_evot_tab_fields][]" value="prefetch_scheduled" />
+									<input type="hidden" name="<?php echo esc_attr( Options::OPT ); ?>[_evot_tab_fields][]" value="translate_archives" />
+									<input type="hidden" name="<?php echo esc_attr( Options::OPT ); ?>[_evot_tab_fields][]" value="archive_taxonomies" />
 
 									<div class="evos-card__head">
 										<h2>模式 B · 纯 API 全站托管 &amp; 语义自动引擎</h2>
@@ -1448,6 +1450,28 @@ final class Admin {
 									<div class="evos-checks-stack evos-mt-8">
 										<label><input type="checkbox" name="<?php echo esc_attr( Options::OPT ); ?>[multi_lang_requests]" value="1" <?php checked( 1, (int) ( $opts['multi_lang_requests'] ?? 1 ) ); ?> /> 多语种合并请求（一段原文一次请求返回全部目标语种，规则只发一次）</label>
 										<label><input type="checkbox" name="<?php echo esc_attr( Options::OPT ); ?>[prefetch_scheduled]" value="1" <?php checked( 1, (int) ( $opts['prefetch_scheduled'] ?? 1 ) ); ?> /> 定时发布文章提前翻译（仅「定时 / 未来发布」的文章会预翻，草稿永不预翻）</label>
+									</div>
+
+									<!-- v1.5.3 Archive translation channel (term taxonomy & CPT archives) -->
+									<div class="evos-divider"></div>
+									<div class="evos-card__head">
+										<h2>归档页翻译与收录</h2>
+										<label class="evos-toggle">
+											<input type="checkbox" name="<?php echo esc_attr( Options::OPT ); ?>[translate_archives]" value="1" <?php checked( 1, (int) ( $opts['translate_archives'] ?? 0 ) ); ?> />
+											<span>启用归档页通道</span>
+										</label>
+									</div>
+									<p class="evos-hint">整页扫描分类 / 标签 / 自定义分类法归档页与 CPT 归档页（含归档模板文案、term 名称与描述、SEO 标题与描述），译文进全站词典后整页替换；达标归档自动放行收录并进 hreflang / 分类 Sitemap，未扫描的归档依旧严格 noindex 兜底。</p>
+									<div class="evos-field evos-mt-8">
+										<label class="evos-lbl">分类法白名单（已按当前站点自动填入公开分类法，可直接增删改后保存；每行或逗号一个）</label>
+										<textarea name="<?php echo esc_attr( Options::OPT ); ?>[archive_taxonomies]" rows="3" class="evos-input evos-mono" placeholder="category&#10;post_tag&#10;product_cat"><?php echo esc_html( ArchiveTranslator::editorWhitelistLines() ); ?></textarea>
+										<p class="evos-hint">首次保存即固化为当前清单——此后站点新注册的分类法不再自动加入，需在此手动补一行。</p>
+									</div>
+									<div class="evos-btn-row evos-mt-10">
+										<button type="button" class="evos-btn evos-btn--pri" id="evotBtnAutoArchives">自动全部翻译（后台推进）</button>
+										<button type="button" class="evos-btn evos-btn--sec" id="evotBtnScanArchives">扫描并翻译归档页</button>
+										<button type="button" class="evos-btn evos-btn--sec" id="evotBtnAutoArchivesStop" hidden>停止自动推进</button>
+										<span class="evos-hint" id="evotScanArchivesHint"></span>
 									</div>
 
 									<div class="evos-grid-2 evos-mt-10">

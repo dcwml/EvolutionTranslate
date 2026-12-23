@@ -1,6 +1,6 @@
 <?php
 /**
- * Self-contained portable unit & pipeline test suite for EvolutionTranslate v1.5.2.
+ * Self-contained portable unit & pipeline test suite for EvolutionTranslate v1.5.3.
  * Runs in pure PHP 7.4+ without requiring a live MySQL instance (for CI & pre-packaging gates).
  */
 
@@ -8,7 +8,7 @@ declare(strict_types=1);
 
 define( 'ABSPATH', __DIR__ . '/' );
 define( 'WP_CONTENT_DIR', sys_get_temp_dir() . '/evot_test_wp_content_' . getmypid() );
-define( 'EVOT_VERSION', '1.5.2' );
+define( 'EVOT_VERSION', '1.5.3' );
 define( 'EVOT_FILE', dirname( __DIR__ ) . '/evolution-translate.php' );
 define( 'EVOT_DIR', dirname( __DIR__ ) . '/' );
 define( 'EVOT_CACHE_DIR', WP_CONTENT_DIR . '/cache/evolution-translate/' );
@@ -113,6 +113,7 @@ require_once EVOT_DIR . 'includes/BundleStore.php';
 require_once EVOT_DIR . 'includes/Glossary.php';
 require_once EVOT_DIR . 'includes/Router.php';
 require_once EVOT_DIR . 'includes/DomExtractor.php';
+require_once EVOT_DIR . 'includes/ArchiveTranslator.php';
 require_once EVOT_DIR . 'includes/FormBridge.php';
 require_once EVOT_DIR . 'includes/SeoHead.php';
 require_once EVOT_DIR . 'includes/Updater.php';
@@ -989,10 +990,24 @@ $mockDb = new class() {
 			}
 			return $out;
 		}
+		if ( false !== strpos( $sql, 'evot_segments' ) && false !== strpos( $sql, 'GROUP BY lang, status' ) ) {
+			$agg = array();
+			foreach ( $this->segments as $s ) {
+				$k = (string) $s['lang'] . '|' . (int) ( $s['status'] ?? 1 );
+				$agg[ $k ] = isset( $agg[ $k ] ) ? $agg[ $k ] + 1 : 1;
+			}
+			$out = array();
+			foreach ( $agg as $k => $c ) {
+				list( $lg, $stt ) = explode( '|', $k );
+				$out[] = array( 'lang' => $lg, 'status' => (int) $stt, 'c' => $c );
+			}
+			return $out;
+		}
 		if ( false !== strpos( $sql, 'evot_segments' ) ) {
 			$out = array();
+			$langFilter = isset( $args[0] ) ? (string) $args[0] : '';
 			foreach ( $this->segments as $s ) {
-				if ( $s['lang'] !== $args[0] ) {
+				if ( '' !== $langFilter && $s['lang'] !== $langFilter ) {
 					continue;
 				}
 				if ( false !== strpos( $sql, 'seg_hash IN' ) ) {
@@ -3566,6 +3581,401 @@ require __DIR__ . '/v151-mem.php';
 require __DIR__ . '/v151-api.php';
 require __DIR__ . '/v151-eng.php';
 require __DIR__ . '/v152-ux.php';
+
+// =========================================================================
+// Test 34: v1.5.3 Archive translation channel — negative-key identity, gate, hreflang matrix,
+// sitemap term injection, end-to-end scanOne (LLM mock) & deferred term rescan hook.
+// =========================================================================
+require_once EVOT_DIR . 'includes/ArchiveTranslator.php';
+
+use EvolutionTranslate\ArchiveTranslator;
+
+// --- WordPress shims for archive conditional tags & term APIs (guarded; call-time resolved) ---
+if ( ! function_exists( 'is_category' ) ) {
+	function is_category(): bool {
+		return ! empty( $GLOBALS['_evot_mock_view']['is_category'] );
+	}
+}
+if ( ! function_exists( 'is_tag' ) ) {
+	function is_tag(): bool {
+		return ! empty( $GLOBALS['_evot_mock_view']['is_tag'] );
+	}
+}
+if ( ! function_exists( 'is_tax' ) ) {
+	function is_tax(): bool {
+		return ! empty( $GLOBALS['_evot_mock_view']['is_tax'] );
+	}
+}
+if ( ! function_exists( 'is_post_type_archive' ) ) {
+	function is_post_type_archive(): bool {
+		return ! empty( $GLOBALS['_evot_mock_view']['is_post_type_archive'] );
+	}
+}
+if ( ! function_exists( 'get_queried_object' ) ) {
+	function get_queried_object() {
+		return $GLOBALS['_evot_mock_view']['queried_object'] ?? null;
+	}
+}
+if ( ! function_exists( 'taxonomy_exists' ) ) {
+	function taxonomy_exists( string $t ): bool {
+		return in_array( $t, array( 'category', 'post_tag', 'product_cat' ), true );
+	}
+}
+if ( ! function_exists( 'get_taxonomies' ) ) {
+	function get_taxonomies( array $args = array(), string $out = 'names' ): array {
+		return array( 'category', 'post_tag', 'product_cat' );
+	}
+}
+if ( ! function_exists( 'get_terms' ) ) {
+	function get_terms( $args ) {
+		$tax = is_array( $args ) ? (string) ( $args['taxonomy'] ?? '' ) : '';
+		$out = array();
+		foreach ( (array) ( $GLOBALS['_evot_mock_terms'] ?? array() ) as $t ) {
+			if ( '' === $tax || ( is_object( $t ) && (string) ( $t->taxonomy ?? '' ) === $tax ) ) {
+				$out[] = $t;
+			}
+		}
+		return $out;
+	}
+}
+if ( ! function_exists( 'get_term_link' ) ) {
+	function get_term_link( $term ) {
+		$tid = is_object( $term ) ? (int) $term->term_id : (int) $term;
+		return (string) ( $GLOBALS['_evot_mock_term_links'][ $tid ] ?? '' );
+	}
+}
+if ( ! function_exists( 'get_post_types' ) ) {
+	function get_post_types( array $args = array(), string $out = 'names' ): array {
+		return array( 'post', 'page', 'product' );
+	}
+}
+if ( ! function_exists( 'get_post_type_object' ) ) {
+	function get_post_type_object( string $pt ) {
+		$map = array(
+			'post'    => (object) array( 'name' => 'post', 'has_archive' => false ),
+			'page'    => (object) array( 'name' => 'page', 'has_archive' => false ),
+			'product' => (object) array( 'name' => 'product', 'has_archive' => true ),
+		);
+		return $map[ $pt ] ?? null;
+	}
+}
+if ( ! function_exists( 'get_post_type_archive_link' ) ) {
+	function get_post_type_archive_link( string $pt ): string {
+		return 'product' === $pt ? 'https://example.com/product/' : '';
+	}
+}
+if ( ! function_exists( 'get_term_by' ) ) {
+	function get_term_by( string $field, $value, string $taxonomy = '' ) {
+		return $GLOBALS['_evot_mock_term_by'] ?? null;
+	}
+}
+if ( ! function_exists( 'get_term' ) ) {
+	function get_term( int $id, string $taxonomy = '' ) {
+		return $GLOBALS['_evot_mock_term_by'] ?? null;
+	}
+}
+
+// 34a. Negative coverage-key identity: stable, term/CPT ranges never collide, invalid input -> 0.
+evot_assert( -13 === ArchiveTranslator::termCoverageKey( 13 ), 'Term archive coverage key is negative term_id' );
+evot_assert( 0 === ArchiveTranslator::termCoverageKey( 0 ), 'Zero term_id yields key 0 (not an archive)' );
+$cptKeyA = ArchiveTranslator::cptCoverageKey( 'product' );
+$cptKeyB = ArchiveTranslator::cptCoverageKey( 'product' );
+evot_assert( $cptKeyA === $cptKeyB && $cptKeyA <= -( ArchiveTranslator::CPT_KEY_BASE + 1 ), 'CPT archive coverage key deterministic inside reserved range' );
+evot_assert( ArchiveTranslator::cptCoverageKey( '' ) === 0, 'Empty post type yields key 0' );
+
+// 34b. Options sanitize: toggle + taxonomy whitelist (string/array input, dedupe, blocked taxonomy kept but runtime-filtered).
+$archOpts = Options::sanitize(
+	array(
+		'translate_archives' => '1',
+		'archive_taxonomies' => "category, product_cat\ncategory\npost_format",
+	)
+);
+evot_assert( 1 === (int) $archOpts['translate_archives'], 'translate_archives boolean accepted' );
+evot_assert( array( 'category', 'product_cat', 'post_format' ) === $archOpts['archive_taxonomies'], 'archive_taxonomies sanitized to unique sanitize_key list' );
+$archOptsOff = Options::sanitize( array( 'archive_taxonomies' => '' ) );
+evot_assert( array() === $archOptsOff['archive_taxonomies'], 'Empty archive_taxonomies whitelist clears to auto mode' );
+
+// 34c. Whitelist resolution: manual whitelist wins (invalid entries filtered by registry, blocked filtered at runtime).
+Options::patch(
+	array(
+		'target_langs'       => array( 'es' ),
+		'translate_archives' => 1,
+		'archive_taxonomies' => array( 'category', 'does_not_exist', 'post_format' ),
+	)
+);
+evot_assert( array( 'category' ) === ArchiveTranslator::archiveTaxonomies(), 'Manual whitelist keeps valid entries only (registry + blocked filters)' );
+evot_assert( ArchiveTranslator::termAllowedTaxonomy( 'category' ) && ! ArchiveTranslator::termAllowedTaxonomy( 'product_cat' ), 'termAllowedTaxonomy honors manual whitelist' );
+evot_assert( ! ArchiveTranslator::termAllowedTaxonomy( '' ), 'Empty taxonomy never allowed' );
+Options::patch( array( 'archive_taxonomies' => array() ) );
+evot_assert( array( 'category', 'post_tag', 'product_cat' ) === ArchiveTranslator::archiveTaxonomies(), 'Empty whitelist auto-detects public taxonomies minus blocked internals' );
+evot_assert( "category\npost_tag\nproduct_cat" === ArchiveTranslator::editorWhitelistLines(), 'Admin editor textarea pre-fills the auto-detected taxonomy list when nothing stored' );
+Options::patch( array( 'archive_taxonomies' => array( 'category' ) ) );
+evot_assert( 'category' === ArchiveTranslator::editorWhitelistLines(), 'Admin editor textarea mirrors the stored whitelist once materialized' );
+
+// 34d. Enumeration: whitelisted term archives + public has_archive CPT archives.
+$GLOBALS['_evot_mock_terms']     = array(
+	(object) array( 'term_id' => 5, 'name' => 'Guides', 'taxonomy' => 'category' ),
+	(object) array( 'term_id' => 9, 'name' => 'Tagged', 'taxonomy' => 'post_tag' ),
+);
+$GLOBALS['_evot_mock_term_links'] = array(
+	5 => 'https://example.com/category/guides/',
+	9 => 'https://example.com/tag/tagged/',
+);
+$arcList = ArchiveTranslator::enumerate();
+evot_assert( 2 === count( $arcList ), 'Enumerate lists whitelisted term archive + CPT archive only' );
+evot_assert( -5 === $arcList[0]['key'] && 'https://example.com/category/guides/' === $arcList[0]['url'], 'Enumerate term entry carries negative key and term link' );
+$cptEntry = null;
+foreach ( $arcList as $e ) {
+	if ( 'cpt' === $e['kind'] ) {
+		$cptEntry = $e;
+	}
+}
+evot_assert( null !== $cptEntry && $cptEntry['key'] === $cptKeyA && 'https://example.com/product/' === $cptEntry['url'], 'Enumerate CPT archive entry uses stable negative key' );
+
+// 34e. scanOne failure path: empty loopback HTML -> graceful error, no coverage keys written.
+$GLOBALS['_evot_mock_http_body'] = '';
+$arcEntry5 = array( 'key' => -5, 'url' => 'https://example.com/category/guides/', 'label' => 'Guides (category)', 'kind' => 'term', 'id' => 5 );
+$failRes   = ArchiveTranslator::scanOne( $arcEntry5, array( 'es' ) );
+evot_assert( empty( $failRes['ok'] ) && '' !== (string) ( $failRes['error'] ?? '' ), 'scanOne fails gracefully on empty archive fetch' );
+evot_assert( 0.0 === BundleStore::getCoverage( 'es', -5 ), 'Failed scan never writes archive coverage keys' );
+
+// 34f. scanOne end-to-end with LLM mock: full-page scan -> dirty -> LLM -> post_id=0 dictionary -> negative coverage.
+FormBridge::clearJsStrings();
+$GLOBALS['wpdb'] = $mockDb; // earlier suite sections unset the shared mock wpdb; restore for saveSegments/compileSnapshot.
+$GLOBALS['_evot_mock_options']['llm_api_key'] = 'evot-unit-mock-token-local';
+$archHtml   = '<!doctype html><html><head><title>Hospital Bed Guides</title>'
+	. '<meta name="description" content="All hospital bed guides and resources.">'
+	. '</head><body><h1>Guides</h1><p>Showing all 12 results.</p></body></html>';
+$GLOBALS['_evot_mock_http_body'] = $archHtml;
+$GLOBALS['_evot_mock_http_calls'] = array();
+$archSegs   = DomExtractor::scanHtmlSegments( $archHtml );
+$archSegMap = array(
+	BundleStore::hash( 'Hospital Bed Guides' )                 => '病院ベッドガイド',
+	BundleStore::hash( 'All hospital bed guides and resources.' ) => 'すべての病院ベッド関連ガイドと資料。',
+	BundleStore::hash( 'Guides' )                              => 'ガイド',
+	BundleStore::hash( 'Showing all 12 results.' )             => '全12件を表示中。',
+);
+$archPayload = $archSegMap;
+// Mirror extractBundle's `js_ui` merge so the canned LLM payload covers every extracted segment deterministically.
+if ( class_exists( FormBridge::class ) && method_exists( FormBridge::class, 'allRegisteredStrings' ) ) {
+	foreach ( FormBridge::allRegisteredStrings() as $jsStr ) {
+		$norm = BundleStore::normalize( (string) $jsStr );
+		if ( '' !== $norm && ! Glossary::isNonTranslatableToken( $norm ) && ! isset( $archPayload[ sha1( $norm ) ] ) ) {
+			$archPayload[ sha1( $norm ) ] = 'UI-' . $norm;
+		}
+	}
+}
+$GLOBALS['_evot_mock_llm_payload'] = $archPayload;
+$scanRes = ArchiveTranslator::scanOne( $arcEntry5, array( 'es' ) );
+evot_assert( ! empty( $scanRes['ok'] ), 'scanOne succeeds against mocked archive HTML + LLM' );
+evot_assert( count( $scanRes['coverage'] ?? array() ) === 1 && 100.0 === (float) ( $scanRes['coverage']['es'] ?? 0 ), 'scanOne writes 100% coverage for es' );
+evot_assert( 100.0 === BundleStore::getCoverage( 'es', -5 ), 'Negative coverage key -5 persisted with 100%' );
+evot_assert( ArchiveTranslator::isArchiveIndexable( 'es', -5 ), 'Scanned 100% archive passes archive gate' );
+evot_assert( ! ArchiveTranslator::isArchiveIndexable( 'es', -6 ), 'Never-scanned term key stays gated' );
+evot_assert( ! ArchiveTranslator::isArchiveIndexable( 'es', 0 ), 'Key 0 is never archive-indexable' );
+evot_assert( count( $GLOBALS['_evot_mock_http_calls'] ) >= 1, 'scanOne issued LLM POST via shared engine' );
+// Segments were persisted into the global dictionary (post_id=0) -> rendering replaces archive content.
+$renderedArchive = DomExtractor::renderTranslatedPage( $archHtml, 'es', 0 );
+evot_assert( false !== strpos( $renderedArchive, '病院ベッドガイド' ), 'Archive <title> rendered from translated global dictionary' );
+evot_assert( false !== strpos( $renderedArchive, '全12件を表示中。' ), 'Archive body text rendered from translated global dictionary' );
+
+// 34g. Gate & hreflang matrix on a translated category archive view.
+$GLOBALS['_evot_mock_view'] = array(
+	'is_singular'   => false,
+	'is_front_page' => false,
+	'is_home'       => false,
+	'is_404'        => false,
+	'is_search'     => false,
+	'is_category'   => true,
+	'queried_id'    => 0,
+	'queried_object' => (object) array( 'term_id' => 5, 'taxonomy' => 'category', 'name' => 'Guides' ),
+);
+evot_assert( -5 === ArchiveTranslator::currentArchiveCoverageKey(), 'Category archive view resolves negative term key' );
+// Earlier RTL regression sections flip Router statics to `ar` and never restore; re-anchor for gate checks.
+$refLang34    = new ReflectionProperty( Router::class, 'currentLang' );
+$refLang34->setAccessible( true );
+$refLang34->setValue( null, 'es' );
+$refIsTrans34 = new ReflectionProperty( Router::class, 'isTranslatedRequest' );
+$refIsTrans34->setAccessible( true );
+$refIsTrans34->setValue( null, true );
+evot_assert( ! SeoHead::isCurrentRequestGated(), 'Translated category archive with 100% negative-key coverage passes gate' );
+evot_assert( SeoHead::currentIndexableForLang( 'es' ), 'currentIndexableForLang true for covered archive' );
+evot_assert( ! SeoHead::currentIndexableForLang( 'ar' ), 'currentIndexableForLang false for uncovered target on same archive' );
+$arcRobots = SeoHead::filterRankMathRobots( array( 'index' => 'index', 'follow' => 'follow' ) );
+evot_assert( 'index' === ( $arcRobots['index'] ?? '' ), 'Rank Math robots keeps index on archive that passed the gate' );
+
+// Unscanned archive view stays strictly gated (v1.4.0 contract preserved).
+$GLOBALS['_evot_mock_view']['queried_object'] = (object) array( 'term_id' => 6, 'taxonomy' => 'category', 'name' => 'Unscanned' );
+evot_assert( -6 === ArchiveTranslator::currentArchiveCoverageKey(), 'Unscanned category resolves its negative key' );
+evot_assert( SeoHead::isCurrentRequestGated(), 'Never-scanned archive view remains gated (noindex, follow)' );
+
+// Search view: never an archive-translation target, stays gated even with translate_archives on.
+$GLOBALS['_evot_mock_view']['is_search']    = true;
+$GLOBALS['_evot_mock_view']['is_category']  = false;
+$GLOBALS['_evot_mock_view']['queried_object'] = null;
+evot_assert( 0 === ArchiveTranslator::currentArchiveCoverageKey(), 'Search view resolves no archive key' );
+evot_assert( SeoHead::isCurrentRequestGated(), 'Search view remains gated with translate_archives on' );
+
+// CPT archive view.
+$GLOBALS['_evot_mock_view']['is_search']            = false;
+$GLOBALS['_evot_mock_view']['is_post_type_archive'] = true;
+$GLOBALS['_evot_mock_view']['queried_object']       = (object) array( 'name' => 'product', 'has_archive' => true );
+evot_assert( $cptKeyA === ArchiveTranslator::currentArchiveCoverageKey(), 'CPT archive view resolves stable negative CPT key' );
+BundleStore::updateCoverage( 'es', $cptKeyA, 100.0 );
+evot_assert( ! SeoHead::isCurrentRequestGated(), 'Scanned CPT archive with 100% coverage passes gate' );
+
+// Feature switch off: coverage keys alone never unlock anything.
+Options::patch( array( 'translate_archives' => 0 ) );
+$GLOBALS['_evot_mock_view']['is_category']         = true;
+$GLOBALS['_evot_mock_view']['is_post_type_archive'] = false;
+$GLOBALS['_evot_mock_view']['queried_object']      = (object) array( 'term_id' => 5, 'taxonomy' => 'category', 'name' => 'Guides' );
+evot_assert( 0 === ArchiveTranslator::currentArchiveCoverageKey(), 'Disabled feature resolves no archive key' );
+evot_assert( SeoHead::isCurrentRequestGated(), 'Disabled feature keeps archive gated despite existing coverage' );
+Options::patch( array( 'translate_archives' => 1 ) );
+
+// 34h. Sitemap term injection: whitelisted + gate-passed term emits localized URLs; others strictly do not.
+$GLOBALS['_evot_mock_view']['is_category']   = false;
+$GLOBALS['_evot_mock_view']['queried_object'] = null;
+$termGuides = SeoHead::tagSitemapEntry( array( 'loc' => 'https://example.com/category/guides/' ), 'term', (object) array( 'term_id' => 5, 'taxonomy' => 'category' ) );
+$guidesXml  = SeoHead::appendRankMathMultilangUrls( "<url><loc>https://example.com/category/guides/</loc></url>\n", $termGuides );
+evot_assert( false !== strpos( $guidesXml, 'https://example.com/es/category/guides/' ), 'Gate-passed whitelisted term DOES emit localized sitemap URL' );
+$termUnscanned = SeoHead::tagSitemapEntry( array( 'loc' => 'https://example.com/category/unscanned/' ), 'term', (object) array( 'term_id' => 6, 'taxonomy' => 'category' ) );
+$unscannedXml  = SeoHead::appendRankMathMultilangUrls( "<url><loc>https://example.com/category/unscanned/</loc></url>\n", $termUnscanned );
+evot_assert( false === strpos( $unscannedXml, '/es/category/unscanned/' ), 'Never-scanned term does NOT emit localized sitemap URL' );
+$termForeignTax = SeoHead::tagSitemapEntry( array( 'loc' => 'https://example.com/product_cat/caps/' ), 'term', (object) array( 'term_id' => 8, 'taxonomy' => 'product_cat' ) );
+$foreignXml     = SeoHead::appendRankMathMultilangUrls( "<url><loc>https://example.com/product_cat/caps/</loc></url>\n", $termForeignTax );
+evot_assert( false === strpos( $foreignXml, '/es/product_cat/caps/' ), 'Off-whitelist taxonomy term does NOT emit localized sitemap URL' );
+$userEntryXml = SeoHead::appendRankMathMultilangUrls( "<url><loc>https://example.com/author/admin/</loc></url>\n", array( '_evot_type' => 'user', 'loc' => 'https://example.com/author/admin/' ) );
+evot_assert( false === strpos( $userEntryXml, '/es/author/admin/' ), 'User sitemap entries still never receive localized URLs' );
+
+// 34i. Deferred single-term rescan hook records a cron event without blocking.
+$GLOBALS['_evot_mock_term_by'] = (object) array( 'term_id' => 5, 'name' => 'Guides', 'taxonomy' => 'category' );
+$GLOBALS['_evot_mock_cron']    = array();
+ArchiveTranslator::onTermSaved( 5, 'category' );
+evot_assert( ! empty( $GLOBALS['_evot_mock_cron'] ) && ArchiveTranslator::RESCAN_HOOK === ( $GLOBALS['_evot_mock_cron'][0]['hook'] ?? '' ), 'edited_term_taxonomy schedules deferred archive rescan' );
+$GLOBALS['_evot_mock_cron'] = array();
+ArchiveTranslator::onTermSaved( 5, 'post_tag' );
+evot_assert( empty( $GLOBALS['_evot_mock_cron'] ), 'Off-whitelist taxonomy term save schedules nothing' );
+
+// 34j. Dashboard stats invariant: archive negative coverage keys (written by 34f/34g) are excluded from
+// tracked_pages AND from the avg_coverage denominator — the v1.5.2 avg metric stays page-scoped.
+$covEs    = BundleStore::loadCoverageMap( 'es' );
+$posSum   = 0.0;
+$posCount = 0;
+foreach ( $covEs as $k => $pct ) {
+	if ( (int) $k >= 0 ) {
+		++$posCount;
+		$posSum += (float) $pct;
+	}
+}
+evot_assert( $posCount > 0, 'es coverage map holds non-negative page keys before stats assertions' );
+$esStats = BundleStore::stats()['languages']['es'] ?? array();
+evot_assert( $posCount === (int) ( $esStats['tracked_pages'] ?? -1 ), 'stats tracked_pages excludes archive negative coverage keys' );
+evot_assert( round( $posSum / $posCount, 1 ) === (float) ( $esStats['avg_coverage'] ?? -1.0 ), 'stats avg_coverage denominator excludes archive negative coverage keys' );
+
+// 34k. Unattended auto chain: finish-in-one-leg when all complete; partial archive keeps the chain
+// alive with one cron event per tick; duplicate start is a no-op; lock-busy defers; deadline and
+// round caps stop the chain; cancel clears marker + scheduled events.
+$countAutoEvents = static function (): int {
+	$n = 0;
+	foreach ( (array) $GLOBALS['_evot_mock_cron'] as $ev ) {
+		if ( (string) ( $ev['hook'] ?? '' ) === ArchiveTranslator::AUTO_HOOK ) {
+			++$n;
+		}
+	}
+	return $n;
+};
+ArchiveTranslator::autoCancel();
+evot_assert( null === ArchiveTranslator::autoState(), 'No auto marker before the first start' );
+
+// (k1) All archives already complete -> first leg finishes, marker kept with finished_at, zero cron events.
+$GLOBALS['_evot_mock_cron'] = array();
+$s1 = ArchiveTranslator::autoStart( array( 'es' ), false );
+evot_assert( ! empty( $s1['ok'] ) && ! empty( $s1['leg']['finished'] ), 'Auto start with all-complete archives finishes in the first leg' );
+$s1State = ArchiveTranslator::autoState();
+evot_assert( is_array( $s1State ) && ! empty( $s1State['finished_at'] ), 'Finished auto run keeps a finished_at marker for UI' );
+evot_assert( 0 === $countAutoEvents(), 'Finished first leg schedules no cron events' );
+
+// (k2) Partial archive -> chain stays alive: rounds=1, exactly one re-arm event, no finished_at.
+$GLOBALS['_evot_mock_terms'][]     = (object) array( 'term_id' => 7, 'name' => 'Partial', 'taxonomy' => 'category' );
+$GLOBALS['_evot_mock_term_links'][7] = 'https://example.com/category/partial/';
+$partialHtml = '<!doctype html><html><head><title>Partial Archive</title></head><body><h1>Partial Heading</h1><p>Untranslated tail sentence.</p></body></html>';
+$GLOBALS['_evot_mock_http_body']  = $partialHtml;
+$GLOBALS['_evot_mock_llm_payload'] = array( BundleStore::hash( 'Partial Archive' ) => '部分アーカイブ' );
+$GLOBALS['_evot_mock_cron'] = array();
+$s2 = ArchiveTranslator::autoStart( array( 'es' ), false );
+$s2State = ArchiveTranslator::autoState();
+evot_assert( ! empty( $s2['ok'] ) && empty( $s2['already_running'] ), 'Auto start with a partial archive begins a new chain' );
+evot_assert( is_array( $s2State ) && 1 === (int) $s2State['rounds'] && empty( $s2State['finished_at'] ), 'First productive leg records round 1 and stays active' );
+evot_assert( 1 === $countAutoEvents(), 'Active chain re-arms exactly one cron event' );
+
+// (k3) Duplicate start is a no-op (no extra legs, no extra events).
+$cronBefore = count( $GLOBALS['_evot_mock_cron'] );
+$s3 = ArchiveTranslator::autoStart( array( 'es' ), false );
+evot_assert( ! empty( $s3['ok'] ) && ! empty( $s3['already_running'] ), 'Duplicate auto start is reported as already running' );
+evot_assert( count( $GLOBALS['_evot_mock_cron'] ) === $cronBefore, 'Duplicate start schedules nothing new' );
+
+// (k4) Each cron tick advances one leg and re-arms exactly once.
+$GLOBALS['_evot_mock_cron'] = array();
+ArchiveTranslator::autoTick();
+$s4State = ArchiveTranslator::autoState();
+evot_assert( is_array( $s4State ) && 2 === (int) $s4State['rounds'] && 1 === $countAutoEvents(), 'Cron tick runs one leg (rounds=2) and re-arms exactly one event' );
+
+// (k5) Queue lock held -> tick defers without burning a leg (rounds unchanged, stall timer starts).
+set_transient( 'evot_queue_lock', 1, 120 );
+$GLOBALS['_evot_mock_cron'] = array();
+ArchiveTranslator::autoTick();
+$s5State = ArchiveTranslator::autoState();
+evot_assert( is_array( $s5State ) && 2 === (int) $s5State['rounds'] && (int) $s5State['stall_since'] > 0 && 1 === $countAutoEvents(), 'Busy queue lock defers the tick (rounds unchanged, stall timer armed, one re-arm)' );
+delete_transient( 'evot_queue_lock' );
+
+// (k6) Deadline fuse: an already-expired marker still completes its leg, then stops with no re-arm.
+update_option(
+	ArchiveTranslator::AUTO_OPT,
+	array(
+		'langs'       => array( 'es' ),
+		'force'       => false,
+		'started_at'  => time() - 7200,
+		'rounds'      => 1,
+		'deadline'    => time() - 10,
+		'stall_since' => 0,
+		'last_note'   => '',
+	),
+	false
+);
+$GLOBALS['_evot_mock_cron'] = array();
+ArchiveTranslator::autoTick();
+$s6State = ArchiveTranslator::autoState();
+evot_assert( is_array( $s6State ) && ! empty( $s6State['finished_at'] ) && 0 === $countAutoEvents(), 'Expired deadline stops the chain after the current leg (no re-arm)' );
+
+// (k7) Round cap: rounds=50 with a partial archive -> leg 51 runs, cap hits, chain stops.
+update_option(
+	ArchiveTranslator::AUTO_OPT,
+	array(
+		'langs'       => array( 'es' ),
+		'force'       => false,
+		'started_at'  => time() - 60,
+		'rounds'      => ArchiveTranslator::AUTO_MAX_ROUNDS,
+		'deadline'    => time() + 3600,
+		'stall_since' => 0,
+		'last_note'   => '',
+	),
+	false
+);
+$GLOBALS['_evot_mock_cron'] = array();
+ArchiveTranslator::autoTick();
+$s7State = ArchiveTranslator::autoState();
+evot_assert( is_array( $s7State ) && ! empty( $s7State['finished_at'] ) && 0 === $countAutoEvents(), 'Round cap stops the chain (no re-arm past max rounds)' );
+
+// (k8) Cancel clears both the marker and any scheduled events.
+wp_schedule_single_event( time() + 60, ArchiveTranslator::AUTO_HOOK );
+wp_schedule_single_event( time() + 120, ArchiveTranslator::AUTO_HOOK );
+$cancelled = ArchiveTranslator::autoCancel();
+evot_assert( true === $cancelled && null === ArchiveTranslator::autoState() && 0 === $countAutoEvents(), 'Cancel removes the marker and all scheduled auto events' );
+
+// Restore default-off state for the remainder of the suite.
+Options::patch( array( 'translate_archives' => 0, 'archive_taxonomies' => array() ) );
+
 // Clean temporary test directory.
 $it = new RecursiveIteratorIterator(
 	new RecursiveDirectoryIterator( WP_CONTENT_DIR, RecursiveDirectoryIterator::SKIP_DOTS ),

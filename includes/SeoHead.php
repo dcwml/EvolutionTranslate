@@ -87,16 +87,39 @@ final class SeoHead {
 
 	/**
 	 * Whether the current translated request is blocked from indexing by the 95% Readiness Gate.
+	 *
+	 * v1.5.3: eligible archive views (term taxonomy / CPT archive with `translate_archives` on) are
+	 * gated by their NEGATIVE coverage key instead of unconditional `noindex`: never-scanned archives
+	 * stay gated, scanned archives unlock at the gate threshold like any singular page.
 	 */
 	public static function isCurrentRequestGated(): bool {
 		if ( ! Router::isTranslatedRequest() || is_admin() ) {
 			return false;
 		}
 		if ( self::isNonSingularArchiveView() ) {
-			return true;
+			$archKey = ArchiveTranslator::currentArchiveCoverageKey();
+			if ( 0 === $archKey ) {
+				return true;
+			}
+			return ! ArchiveTranslator::isArchiveIndexable( Router::currentLang(), $archKey );
 		}
 		$postId = self::currentResolvedPostId();
 		return ! BundleStore::isIndexable( Router::currentLang(), $postId );
+	}
+
+	/**
+	 * Whether target language `$code` is indexable for the CURRENT frontend view, archive-aware
+	 * (negative coverage key on archives; singular post coverage otherwise). Used by the hreflang
+	 * matrix and the frontend switcher so per-target links never leak gated translations.
+	 *
+	 * @param string $code Target language code.
+	 */
+	public static function currentIndexableForLang( string $code ): bool {
+		$archKey = ArchiveTranslator::currentArchiveCoverageKey();
+		if ( 0 !== $archKey ) {
+			return ArchiveTranslator::isArchiveIndexable( $code, $archKey );
+		}
+		return BundleStore::isIndexable( $code, self::currentResolvedPostId() );
 	}
 
 	/**
@@ -156,14 +179,21 @@ final class SeoHead {
 		$postId       = self::currentResolvedPostId();
 		$skipHreflang = is_404() || is_search();
 
+		// v1.5.3: on eligible archive views the per-target indexability matrix reads the NEGATIVE coverage key.
+		$archKey = ArchiveTranslator::currentArchiveCoverageKey();
+		if ( 0 !== $archKey ) {
+			$postId = $archKey;
+		}
+
 		// Skip hreflang (but NEVER skip RTL CSS guard!) on pages explicitly marked noindex in Rank Math or Yoast SEO (e.g. `/thank-you/`).
-		if ( ! $skipHreflang && self::isPostMarkedNoindex( $postId ) ) {
+		if ( ! $skipHreflang && $postId > 0 && self::isPostMarkedNoindex( $postId ) ) {
 			$skipHreflang = true;
 		}
 
-		// Q7: Only emit hreflang cluster if current request itself is indexable singular/front view (never emit hreflang on gated or untranslated archive pages!).
+		// Q7: Only emit hreflang cluster if current request itself is indexable (gated requests — including
+		// never-scanned archives, author/date/search/404 — never emit hreflang).
 		$targets = Options::targetLangs();
-		if ( ! $skipHreflang && Options::get( 'seo_hreflang', 1 ) && ! empty( $targets ) && ! self::isNonSingularArchiveView() && ! self::isCurrentRequestGated() ) {
+		if ( ! $skipHreflang && Options::get( 'seo_hreflang', 1 ) && ! empty( $targets ) && ! self::isCurrentRequestGated() ) {
 			$srcLang = Router::sourceLang();
 			$srcUrl  = Router::currentSourceUrl();
 			$srcInfo = Languages::get( $srcLang );
@@ -171,7 +201,7 @@ final class SeoHead {
 
 			$indexableLangs = array();
 			foreach ( $targets as $code ) {
-				if ( BundleStore::isIndexable( $code, $postId ) ) {
+				if ( self::currentIndexableForLang( $code ) ) {
 					$indexableLangs[] = $code;
 				}
 			}
@@ -271,6 +301,11 @@ final class SeoHead {
 					$url['_evot_id'] = (int) $object->ID;
 				}
 			}
+			// v1.5.3: tag term entries so `appendRankMathMultilangUrls` can gate them by negative archive coverage.
+			if ( 'term' === $type && is_object( $object ) && isset( $object->term_id ) ) {
+				$url['_evot_id']  = (int) $object->term_id;
+				$url['_evot_tax'] = (string) ( $object->taxonomy ?? '' );
+			}
 		}
 		return $url;
 	}
@@ -302,9 +337,22 @@ final class SeoHead {
 			return $output;
 		}
 
-		// Never emit multilingual URLs for taxonomy/term/author/non-post sitemap entries.
-		if ( isset( $url['_evot_type'] ) && 'post' !== $url['_evot_type'] ) {
+		// Only `post` and v1.5.3 whitelist-gated `term` entries receive multilingual URLs;
+		// `user` and unknown entry types are still strictly skipped.
+		$entryType = isset( $url['_evot_type'] ) ? (string) $url['_evot_type'] : '';
+		if ( '' !== $entryType && ! in_array( $entryType, array( 'post', 'term' ), true ) ) {
 			return $output;
+		}
+		$archKey = 0;
+		if ( 'term' === $entryType ) {
+			if ( ! ArchiveTranslator::termAllowedTaxonomy( (string) ( $url['_evot_tax'] ?? '' ) ) ) {
+				return $output;
+			}
+			$termId = (int) ( $url['_evot_id'] ?? 0 );
+			if ( $termId <= 0 ) {
+				return $output;
+			}
+			$archKey = ArchiveTranslator::termCoverageKey( $termId );
 		}
 
 		$exRaw  = (string) Options::get( 'sitemap_exclude_cpts', 'ps_item' );
@@ -315,7 +363,10 @@ final class SeoHead {
 		}
 
 		$loc = (string) $url['loc'];
-		if ( isset( $url['_evot_id'] ) ) {
+		if ( 0 !== $archKey ) {
+			// Term archive entry: indexability is resolved from the NEGATIVE archive coverage key below.
+			$postId = $archKey;
+		} elseif ( isset( $url['_evot_id'] ) ) {
 			$postId = (int) $url['_evot_id'];
 		} else {
 			$isHomeLoc = rtrim( $loc, '/' ) === rtrim( (string) home_url( '/' ), '/' );
@@ -331,7 +382,7 @@ final class SeoHead {
 			}
 		}
 
-		if ( self::isPostMarkedNoindex( $postId ) ) {
+		if ( 0 === $archKey && self::isPostMarkedNoindex( $postId ) ) {
 			return $output;
 		}
 
@@ -352,7 +403,12 @@ final class SeoHead {
 		$extra   = '';
 
 		foreach ( $targets as $code ) {
-			if ( ! BundleStore::isIndexable( $code, $postId ) ) {
+			if ( 0 !== $archKey ) {
+				$idxOk = ArchiveTranslator::isArchiveIndexable( $code, $archKey );
+			} else {
+				$idxOk = BundleStore::isIndexable( $code, $postId );
+			}
+			if ( ! $idxOk ) {
 				continue;
 			}
 			$tLoc   = Router::urlForLang( $loc, $code );
@@ -426,6 +482,24 @@ final class SeoHead {
 					echo "\t\t<lastmod>" . esc_html( (string) $mod ) . "</lastmod>\n";
 				}
 				echo "\t</url>\n";
+			}
+		}
+
+		// v1.5.3: archive views (term taxonomy archives & CPT post-type archives) gated by negative coverage keys.
+		if ( class_exists( ArchiveTranslator::class ) && ArchiveTranslator::isEnabled() ) {
+			foreach ( ArchiveTranslator::enumerate() as $arc ) {
+				$arcUrl = (string) ( $arc['url'] ?? '' );
+				$arcKey = (int) ( $arc['key'] ?? 0 );
+				if ( '' === $arcUrl || 0 === $arcKey ) {
+					continue;
+				}
+				foreach ( $targets as $code ) {
+					if ( ! ArchiveTranslator::isArchiveIndexable( $code, $arcKey ) ) {
+						continue;
+					}
+					$tLoc = Router::urlForLang( $arcUrl, $code );
+					echo "\t<url>\n\t\t<loc>" . esc_url( $tLoc ) . "</loc>\n\t</url>\n";
+				}
 			}
 		}
 

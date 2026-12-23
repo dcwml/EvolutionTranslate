@@ -4,7 +4,7 @@ Tags: translation, multilingual, seo, hreflang, ai-localization
 Requires at least: 5.8
 Tested up to: 6.8
 Requires PHP: 7.4
-Stable tag: 1.5.2
+Stable tag: 1.5.3
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -15,6 +15,9 @@ AI-native whole-page semantic localization engine with O(1) compiled PHP snapsho
 EvolutionTranslate replaces bloated legacy translation plugins with an O(1) zero-SQL compiled snapshot architecture, whole-sentence inline-tag reordering, a 95% Readiness Indexation Gate, Contact Form 7 inquiry language attribution, and native EvolutionCache synergy.
 
 == Changelog ==
+
+= 1.5.3 =
+* Added the archive translation & indexation channel (`ArchiveTranslator`, `SeoHead`, `FrontendSwitcher`, `Rest`, `Cli`, `Admin`): opt-in `translate_archives` scans FULL rendered term-taxonomy / CPT archive HTML (term name, description, archive template copy, SEO title/meta) through the shared LLM engine and persists segments into the `post_id=0` global dictionary, so archives render translated with zero render-layer changes. Per-archive indexability is tracked under negative `coverage.php` keys (`-(term_id)` / reserved CPT range): never-scanned archives keep the strict `noindex, follow` gate, gate-passing archives unlock `index, follow`, join the hreflang cluster, and inject localized URLs into Rank Math/Yoast term sitemaps plus the standalone multilang sitemap. Manual taxonomy whitelist (`archive_taxonomies`, Admin textarea pre-filled with the auto-detected public taxonomies for direct add/remove editing; first save freezes the list), deferred `edited_term_taxonomy`/`created_term` rescan cron, `GET /archives`, `POST /archives/scan`, `wp evot scan-archives`, and an Admin Mode B settings card with a one-click scan button plus an unattended「自动全部翻译」chain (WP-Cron self-re-arming with round/time/stall fuses and a cancel button); archive coverage keys never distort Dashboard page stats (877 regression assertions).
 
 = 1.5.2 =
 * Recognized 301/302/307/308 redirected legacy posts cleanly (`DomExtractor`, `UpgradeAuditor`, `Admin`): `fetchInternalHtmlDetailed()` classifies cross-URL redirects as `source = 'redirected'` with `redirect_target`, and site-wide audits record them under calm `redirected_count` / `redirected_urls` instead of yellow `fetch_failed_count` alerts.
