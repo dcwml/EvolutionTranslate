@@ -182,7 +182,7 @@ final class Rest {
 	}
 
 	/**
-	 * Register all 27 REST endpoints.
+	 * Register all 29 REST endpoints.
 	 */
 	public static function registerRoutes(): void {
 		$auth = array( __CLASS__, 'checkAuth' );
@@ -469,6 +469,26 @@ final class Rest {
 				'methods'             => 'POST',
 				'permission_callback' => $auth,
 				'callback'            => array( __CLASS__, 'postArchivesScan' ),
+			)
+		);
+
+		register_rest_route(
+			self::NS,
+			'/archives/work',
+			array(
+				'methods'             => array( 'GET', 'POST' ),
+				'permission_callback' => $auth,
+				'callback'            => array( __CLASS__, 'getArchivesWork' ),
+			)
+		);
+
+		register_rest_route(
+			self::NS,
+			'/archives/submit',
+			array(
+				'methods'             => 'POST',
+				'permission_callback' => $auth,
+				'callback'            => array( __CLASS__, 'postArchivesSubmit' ),
 			)
 		);
 
@@ -1576,30 +1596,93 @@ final class Rest {
 	 * Manual mode returns partial stats + `remaining` so callers can re-invoke until drained.
 	 */
 	public static function postArchivesScan( \WP_REST_Request $request ): \WP_REST_Response {
-		$data   = (array) $request->get_json_params();
+		$data  = (array) $request->get_json_params();
 		if ( empty( $data ) ) {
 			$data = (array) $request->get_body_params();
 		}
-		$langs  = isset( $data['langs'] ) && is_array( $data['langs'] ) ? array_map( 'strval', $data['langs'] ) : array();
-		$force  = ! empty( $data['force'] );
-		if ( ! empty( $data['cancel'] ) ) {
+		$langs = isset( $data['langs'] ) && is_array( $data['langs'] ) ? array_map( 'strval', $data['langs'] ) : array();
+		$force = self::parseBoolArg( $data['force'] ?? null, false );
+		if ( self::parseBoolArg( $data['cancel'] ?? null, false ) ) {
 			$had = ArchiveTranslator::autoCancel();
 			return new \WP_REST_Response(
 				array(
-					'ok'       => true,
+					'ok'        => true,
 					'cancelled' => $had,
-					'message'  => $had ? '自动推进已停止（已完成的部分保留）。' : '当前没有进行中的自动推进。',
+					'message'   => $had ? '自动推进已停止（已完成的部分保留）。' : '当前没有进行中的自动推进。',
 				),
 				200
 			);
 		}
-		if ( ! empty( $data['auto'] ) ) {
+		if ( self::parseBoolArg( $data['auto'] ?? null, false ) ) {
 			$res = ArchiveTranslator::autoStart( $langs, $force );
 			return new \WP_REST_Response( $res, ! empty( $res['ok'] ) ? 200 : 400 );
 		}
 		$budget = isset( $data['budget'] ) ? max( 0, min( 300, (int) $data['budget'] ) ) : 45;
 		$res    = ArchiveTranslator::scanAll( $langs, $budget, $force );
 		return new \WP_REST_Response( $res, ! empty( $res['ok'] ) ? 200 : 400 );
+	}
+
+	/**
+	 * 10f) GET|POST `/archives/work` (v1.5.3 Mode A): Claim compact dirty-only translation work for an archive
+	 * (`key=<neg_key>` or omit to auto-pick next incomplete archive; optional `raw_html`, `exclude_keys`). Zero LLM API key needed.
+	 */
+	public static function getArchivesWork( \WP_REST_Request $request ): \WP_REST_Response {
+		$data    = (array) $request->get_json_params();
+		$key     = isset( $data['key'] ) ? (int) $data['key'] : (int) $request->get_param( 'key' );
+		$rawHtml = isset( $data['raw_html'] ) && is_string( $data['raw_html'] )
+			? $data['raw_html']
+			: ( isset( $data['source_html'] ) && is_string( $data['source_html'] ) ? $data['source_html'] : '' );
+		$langRaw = $data['lang'] ?? $data['langs'] ?? $request->get_param( 'lang' ) ?? $request->get_param( 'langs' );
+		$langs   = array();
+		if ( is_array( $langRaw ) ) {
+			$langs = array_map( 'strval', $langRaw );
+		} elseif ( is_string( $langRaw ) && '' !== trim( $langRaw ) && 'all' !== strtolower( trim( $langRaw ) ) ) {
+			$langs = preg_split( '/[\s,]+/', trim( $langRaw ), -1, PREG_SPLIT_NO_EMPTY );
+		}
+		$exRaw       = $data['exclude_keys'] ?? $request->get_param( 'exclude_keys' );
+		$excludeKeys = array();
+		if ( is_array( $exRaw ) ) {
+			foreach ( $exRaw as $ek ) {
+				$eki = (int) $ek;
+				if ( $eki < 0 ) {
+					$excludeKeys[] = $eki;
+				}
+			}
+		} elseif ( is_string( $exRaw ) && '' !== trim( $exRaw ) ) {
+			foreach ( (array) preg_split( '/[\s,]+/', trim( $exRaw ), -1, PREG_SPLIT_NO_EMPTY ) as $ek ) {
+				$eki = (int) $ek;
+				if ( $eki < 0 ) {
+					$excludeKeys[] = $eki;
+				}
+			}
+		}
+		$res  = ArchiveTranslator::extractArchiveWork( $key, (array) $langs, $rawHtml, $excludeKeys );
+		$code = ! empty( $res['ok'] ) ? 200 : ( 'translate_archives_disabled' === (string) ( $res['error'] ?? '' ) ? 403 : 400 );
+		return new \WP_REST_Response( $res, $code );
+	}
+
+	/**
+	 * 10g) POST `/archives/submit` (v1.5.3 Mode A): Submit compact archive translations (`{"key": <neg>, "t": {"<id>": {"<lang>": "..."}}}`),
+	 * validate 5D integrity, save `status=2` into `post_id=0` global dictionary, compile snapshots once/lang, and update negative coverage key.
+	 */
+	public static function postArchivesSubmit( \WP_REST_Request $request ): \WP_REST_Response {
+		$data  = (array) $request->get_json_params();
+		if ( empty( $data ) ) {
+			$data = (array) $request->get_body_params();
+		}
+		$key     = isset( $data['key'] ) ? (int) $data['key'] : 0;
+		$tMap    = isset( $data['t'] ) && is_array( $data['t'] ) ? $data['t'] : array();
+		$langRaw = $data['langs'] ?? $data['lang'] ?? null;
+		$langs   = array();
+		if ( is_array( $langRaw ) ) {
+			$langs = array_map( 'strval', $langRaw );
+		} elseif ( is_string( $langRaw ) && '' !== trim( $langRaw ) && 'all' !== strtolower( trim( $langRaw ) ) ) {
+			$langs = (array) preg_split( '/[\s,]+/', trim( $langRaw ), -1, PREG_SPLIT_NO_EMPTY );
+		}
+		$res   = ArchiveTranslator::submitArchiveTranslations( $key, $tMap, $langs );
+		$err   = (string) ( $res['error'] ?? '' );
+		$code  = ! empty( $res['ok'] ) ? 200 : ( 'translate_archives_disabled' === $err ? 403 : ( 'all_rejected' === $err ? 422 : 400 ) );
+		return new \WP_REST_Response( $res, $code );
 	}
 
 	/**

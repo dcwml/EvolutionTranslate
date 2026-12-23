@@ -738,8 +738,23 @@
     var btnArchAuto = document.getElementById('evotBtnAutoArchives');
     var btnArchAutoStop = document.getElementById('evotBtnAutoArchivesStop');
     var archAutoPolling = false;
+    var archAutoTimer = null;
+    var archAutoGen = 0;
+    function archAutoSchedulePoll(delayMs) {
+      if (archAutoTimer) {
+        clearTimeout(archAutoTimer);
+        archAutoTimer = null;
+      }
+      if (!archAutoPolling) return;
+      archAutoTimer = setTimeout(archAutoPoll, delayMs);
+    }
     function archAutoStopPolling(msg) {
       archAutoPolling = false;
+      archAutoGen += 1;
+      if (archAutoTimer) {
+        clearTimeout(archAutoTimer);
+        archAutoTimer = null;
+      }
       if (btnArchAutoStop) btnArchAutoStop.hidden = true;
       if (btnArchAuto) btnArchAuto.disabled = false;
       var hint = document.getElementById('evotScanArchivesHint');
@@ -747,8 +762,9 @@
     }
     function archAutoPoll() {
       if (!archAutoPolling) return;
+      var gen = archAutoGen;
       api('/archives', 'GET').then(function (res) {
-        if (!archAutoPolling) return;
+        if (!archAutoPolling || gen !== archAutoGen) return;
         var auto = (res && res.auto) || null;
         var hint = document.getElementById('evotScanArchivesHint');
         if (!auto || auto.finished_at) {
@@ -759,10 +775,10 @@
         var total = (res && res.items && res.items.length) || 0;
         var rem = (typeof res.remaining === 'number') ? res.remaining : 0;
         if (hint) hint.textContent = '自动推进中：第 ' + (auto.rounds || 0) + ' 轮 · 剩余 ' + rem + '/' + total + ' 个归档待达标（后台运行，可关闭本页）';
-        setTimeout(archAutoPoll, 12000);
+        archAutoSchedulePoll(12000);
       }).catch(function () {
-        if (!archAutoPolling) return;
-        setTimeout(archAutoPoll, 20000);
+        if (!archAutoPolling || gen !== archAutoGen) return;
+        archAutoSchedulePoll(20000);
       });
     }
     if (btnArchAuto) {
@@ -772,8 +788,16 @@
         if (hint) hint.textContent = '正在启动自动推进（第一轮立即执行）...';
         api('/archives/scan', 'POST', { auto: 1 }).then(function (res) {
           if (res && res.ok) {
+            var legEnded = (res.leg && (res.leg.finished || res.leg.cancelled || res.leg.stopped))
+              || (res.state && res.state.finished_at);
+            if (legEnded) {
+              archAutoStopPolling(res.message || '全部归档已推进完毕，自动推进结束。');
+              toast(res.message || '全部归档已推进完毕');
+              return;
+            }
             if (btnArchAutoStop) btnArchAutoStop.hidden = false;
             archAutoPolling = true;
+            archAutoGen += 1;
             toast(res.message || '自动推进已启动');
             if (hint) hint.textContent = res.message || '自动推进已启动';
             archAutoPoll();
@@ -800,6 +824,39 @@
           toast('停止请求失败，请重试');
         });
       });
+    }
+    // v1.5.3: restore live background auto-chain progress & Stop button when reopening Tab 5 (only when PHP marks active run).
+    if (btnArchAuto) {
+      var initAutoActive = btnArchAuto.getAttribute('data-archive-auto-active') === '1';
+      var initAutoNote = btnArchAuto.getAttribute('data-archive-last-note') || '';
+      var initHint = document.getElementById('evotScanArchivesHint');
+      if (initAutoActive) {
+        btnArchAuto.disabled = true;
+        if (btnArchAutoStop) btnArchAutoStop.hidden = false;
+        archAutoPolling = true;
+        archAutoGen += 1;
+        var initGen = archAutoGen;
+        api('/archives', 'GET').then(function (res) {
+          if (!archAutoPolling || initGen !== archAutoGen) return;
+          var auto = (res && res.auto) || null;
+          if (!auto) {
+            archAutoStopPolling('');
+            return;
+          }
+          if (!auto.finished_at) {
+            var total = (res && res.items && res.items.length) || 0;
+            var rem = (typeof res.remaining === 'number') ? res.remaining : 0;
+            if (initHint) initHint.textContent = '自动推进中：第 ' + (auto.rounds || 0) + ' 轮 · 剩余 ' + rem + '/' + total + ' 个归档待达标（后台运行，可关闭本页）';
+            archAutoSchedulePoll(12000);
+          } else {
+            archAutoStopPolling(auto.last_note || '自动推进已结束。');
+          }
+        }).catch(function () {
+          if (archAutoPolling && initGen === archAutoGen) archAutoSchedulePoll(20000);
+        });
+      } else if (initHint && initAutoNote && !initHint.textContent) {
+        initHint.textContent = initAutoNote;
+      }
     }
 
     var presetBox = document.getElementById('evotLlmPresets');

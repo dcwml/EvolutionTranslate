@@ -110,13 +110,17 @@ final class SeoHead {
 	/**
 	 * Whether target language `$code` is indexable for the CURRENT frontend view, archive-aware
 	 * (negative coverage key on archives; singular post coverage otherwise). Used by the hreflang
-	 * matrix and the frontend switcher so per-target links never leak gated translations.
+	 * matrix and the frontend switcher so per-target links never leak gated translations or fall
+	 * back to homepage `postId=0` coverage on author/date/unscanned/disabled archive views.
 	 *
 	 * @param string $code Target language code.
 	 */
 	public static function currentIndexableForLang( string $code ): bool {
-		$archKey = ArchiveTranslator::currentArchiveCoverageKey();
-		if ( 0 !== $archKey ) {
+		if ( self::isNonSingularArchiveView() ) {
+			$archKey = ArchiveTranslator::currentArchiveCoverageKey();
+			if ( 0 === $archKey ) {
+				return false;
+			}
 			return ArchiveTranslator::isArchiveIndexable( $code, $archKey );
 		}
 		return BundleStore::isIndexable( $code, self::currentResolvedPostId() );
@@ -179,10 +183,27 @@ final class SeoHead {
 		$postId       = self::currentResolvedPostId();
 		$skipHreflang = is_404() || is_search();
 
-		// v1.5.3: on eligible archive views the per-target indexability matrix reads the NEGATIVE coverage key.
+		// v1.5.3: on non-singular archive views, ONLY eligible enabled archives may emit hreflang;
+		// author/date/search/404 and disabled/off-whitelist archives MUST NEVER fall back to homepage postId=0!
 		$archKey = ArchiveTranslator::currentArchiveCoverageKey();
-		if ( 0 !== $archKey ) {
-			$postId = $archKey;
+		if ( self::isNonSingularArchiveView() ) {
+			if ( 0 === $archKey ) {
+				$skipHreflang = true;
+			} else {
+				$postId = $archKey;
+				$qObj   = function_exists( 'get_queried_object' ) ? get_queried_object() : null;
+				if ( $archKey < 0 && $archKey > -ArchiveTranslator::CPT_KEY_BASE ) {
+					$qTax = is_object( $qObj ) ? (string) ( $qObj->taxonomy ?? '' ) : '';
+					if ( self::isTermMarkedNoindex( abs( $archKey ), $qTax ) ) {
+						$skipHreflang = true;
+					}
+				} elseif ( $archKey <= -ArchiveTranslator::CPT_KEY_BASE ) {
+					$qPt = is_object( $qObj ) ? (string) ( $qObj->name ?? '' ) : '';
+					if ( '' !== $qPt && self::isCptArchiveMarkedNoindex( $qPt ) ) {
+						$skipHreflang = true;
+					}
+				}
+			}
 		}
 
 		// Skip hreflang (but NEVER skip RTL CSS guard!) on pages explicitly marked noindex in Rank Math or Yoast SEO (e.g. `/thank-you/`).
@@ -282,6 +303,106 @@ final class SeoHead {
 	}
 
 	/**
+	 * Whether a taxonomy term archive is marked `noindex` in Rank Math or Yoast SEO
+	 * (term-level meta OR taxonomy-wide / empty-taxonomy global options) (v1.5.3).
+	 */
+	public static function isTermMarkedNoindex( int $term_id, string $taxonomy = '' ): bool {
+		if ( $term_id <= 0 ) {
+			return false;
+		}
+		$taxonomy        = sanitize_key( $taxonomy );
+		$rmExplicitIndex = false;
+		if ( function_exists( 'get_term_meta' ) ) {
+			$rmRobots = get_term_meta( $term_id, 'rank_math_robots', true );
+			if ( is_array( $rmRobots ) ) {
+				if ( in_array( 'noindex', $rmRobots, true ) ) {
+					return true;
+				}
+				if ( in_array( 'index', $rmRobots, true ) ) {
+					$rmExplicitIndex = true;
+				}
+			}
+		}
+
+		$yoastTermVal = '';
+		if ( '' !== $taxonomy && function_exists( 'get_option' ) ) {
+			$yoastTaxMeta = get_option( 'wpseo_taxonomy_meta', array() );
+			if ( is_array( $yoastTaxMeta ) && isset( $yoastTaxMeta[ $taxonomy ][ $term_id ]['wpseo_noindex'] ) ) {
+				$yoastTermVal = strtolower( trim( (string) $yoastTaxMeta[ $taxonomy ][ $term_id ]['wpseo_noindex'] ) );
+				if ( 'noindex' === $yoastTermVal ) {
+					return true;
+				}
+			}
+		}
+
+		if ( function_exists( 'get_option' ) ) {
+			// Rank Math global taxonomy robots + empty-taxonomy noindex rules.
+			$rmTitles = get_option( 'rank-math-options-titles', array() );
+			if ( is_array( $rmTitles ) && ! $rmExplicitIndex ) {
+				if ( '' !== $taxonomy && 'on' === (string) ( $rmTitles[ 'tax_' . $taxonomy . '_custom_robots' ] ?? '' ) ) {
+					$taxRobots = (array) ( $rmTitles[ 'tax_' . $taxonomy . '_robots' ] ?? array() );
+					if ( in_array( 'noindex', $taxRobots, true ) ) {
+						return true;
+					}
+				}
+				if ( 'on' === (string) ( $rmTitles['noindex_empty_taxonomies'] ?? '' ) && function_exists( 'get_term' ) ) {
+					$termObj = get_term( $term_id, $taxonomy );
+					if ( is_object( $termObj )
+						&& ( ! function_exists( 'is_wp_error' ) || ! is_wp_error( $termObj ) )
+						&& isset( $termObj->count )
+						&& 0 === (int) $termObj->count
+					) {
+						return true;
+					}
+				}
+			}
+
+			// Yoast global taxonomy noindex rule (unless term meta explicitly forces `index`).
+			if ( '' !== $taxonomy && 'index' !== $yoastTermVal ) {
+				$yoastTitles = get_option( 'wpseo_titles', array() );
+				$yVal        = is_array( $yoastTitles ) ? ( $yoastTitles[ 'noindex-tax-' . $taxonomy ] ?? null ) : null;
+				if ( ! empty( $yVal ) && ! in_array( strtolower( trim( (string) $yVal ) ), array( 'off', 'false', '0' ), true ) ) {
+					return true;
+				}
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Whether a CPT post-type archive is marked `noindex` in Rank Math or Yoast SEO global options (v1.5.3).
+	 */
+	public static function isCptArchiveMarkedNoindex( string $post_type ): bool {
+		$pt = sanitize_key( $post_type );
+		if ( '' === $pt || ! function_exists( 'get_option' ) ) {
+			return false;
+		}
+		$rmTitles = get_option( 'rank-math-options-titles', array() );
+		if ( is_array( $rmTitles ) ) {
+			$archRobots = $rmTitles[ 'pt_' . $pt . '_archive_robots' ] ?? null;
+			if ( is_array( $archRobots ) && in_array( 'noindex', $archRobots, true ) ) {
+				return true;
+			}
+			if ( 'on' === (string) ( $rmTitles[ 'pt_' . $pt . '_custom_robots' ] ?? '' ) ) {
+				$ptRobots = $rmTitles[ 'pt_' . $pt . '_robots' ] ?? null;
+				if ( is_array( $ptRobots )
+					&& in_array( 'noindex', $ptRobots, true )
+					&& ! ( is_array( $archRobots ) && in_array( 'index', $archRobots, true ) )
+				) {
+					return true;
+				}
+			}
+		}
+		$yoastTitles = get_option( 'wpseo_titles', array() );
+		$yArchVal    = is_array( $yoastTitles ) ? ( $yoastTitles[ 'noindex-ptarchive-' . $pt ] ?? null ) : null;
+		if ( ! empty( $yArchVal ) && ! in_array( strtolower( trim( (string) $yArchVal ) ), array( 'off', 'false', '0' ), true ) ) {
+			return true;
+		}
+		return false;
+	}
+
+	/**
 	 * Tag a sitemap entry with `post_type` and `ID` so `appendRankMathMultilangUrls` can enforce excluded CPTs & 95% Gate.
 	 * Registered on both Rank Math `rank_math/sitemap/entry` and Yoast `wpseo_sitemap_entry` (wire-compatible signatures).
 	 *
@@ -345,11 +466,15 @@ final class SeoHead {
 		}
 		$archKey = 0;
 		if ( 'term' === $entryType ) {
-			if ( ! ArchiveTranslator::termAllowedTaxonomy( (string) ( $url['_evot_tax'] ?? '' ) ) ) {
+			if ( ! ArchiveTranslator::isEnabled() ) {
+				return $output;
+			}
+			$termTax = (string) ( $url['_evot_tax'] ?? '' );
+			if ( ! ArchiveTranslator::termAllowedTaxonomy( $termTax ) ) {
 				return $output;
 			}
 			$termId = (int) ( $url['_evot_id'] ?? 0 );
-			if ( $termId <= 0 ) {
+			if ( $termId <= 0 || self::isTermMarkedNoindex( $termId, $termTax ) ) {
 				return $output;
 			}
 			$archKey = ArchiveTranslator::termCoverageKey( $termId );
@@ -491,6 +616,12 @@ final class SeoHead {
 				$arcUrl = (string) ( $arc['url'] ?? '' );
 				$arcKey = (int) ( $arc['key'] ?? 0 );
 				if ( '' === $arcUrl || 0 === $arcKey ) {
+					continue;
+				}
+				if ( 'term' === (string) ( $arc['kind'] ?? '' ) && self::isTermMarkedNoindex( (int) ( $arc['id'] ?? 0 ), (string) ( $arc['taxonomy'] ?? '' ) ) ) {
+					continue;
+				}
+				if ( 'cpt' === (string) ( $arc['kind'] ?? '' ) && self::isCptArchiveMarkedNoindex( (string) ( $arc['id'] ?? '' ) ) ) {
 					continue;
 				}
 				foreach ( $targets as $code ) {

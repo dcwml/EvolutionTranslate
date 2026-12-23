@@ -1453,6 +1453,18 @@ final class Admin {
 									</div>
 
 									<!-- v1.5.3 Archive translation channel (term taxonomy & CPT archives) -->
+									<?php
+									$archEnabled     = ! empty( $opts['translate_archives'] );
+									$archStoredTax   = (array) ( $opts['archive_taxonomies'] ?? array() );
+									$archAutoList    = ArchiveTranslator::archiveTaxonomies();
+									$archTextareaVal = ( $archEnabled || ! empty( $archStoredTax ) ) ? ArchiveTranslator::editorWhitelistLines() : '';
+									$archPlaceholder = ! empty( $archAutoList )
+										? '留空自动检测全部公开分类法（当前：' . implode( ', ', $archAutoList ) . '）'
+										: "category\npost_tag\nproduct_cat";
+									$archAutoState   = ArchiveTranslator::autoState();
+									$archAutoActive  = is_array( $archAutoState ) && empty( $archAutoState['finished_at'] );
+									$archAutoNote    = is_array( $archAutoState ) ? (string) ( $archAutoState['last_note'] ?? '' ) : '';
+									?>
 									<div class="evos-divider"></div>
 									<div class="evos-card__head">
 										<h2>归档页翻译与收录</h2>
@@ -1461,17 +1473,17 @@ final class Admin {
 											<span>启用归档页通道</span>
 										</label>
 									</div>
-									<p class="evos-hint">整页扫描分类 / 标签 / 自定义分类法归档页与 CPT 归档页（含归档模板文案、term 名称与描述、SEO 标题与描述），译文进全站词典后整页替换；达标归档自动放行收录并进 hreflang / 分类 Sitemap，未扫描的归档依旧严格 noindex 兜底。</p>
+									<p class="evos-hint">整页扫描分类 / 标签 / 自定义分类法与 CPT 归档页（含模板文案、term 名称描述、SEO 标题与描述），译文进全站词典后整页替换；达标自动放行收录并进 hreflang / 分类 Sitemap，未扫描的归档依旧严格 noindex 兜底。支持下方模式 B 自动推进，也支持模式 A 外部 AI 通过 <code>GET /archives/work</code> + <code>POST /archives/submit</code> 零 API 费接管。</p>
 									<div class="evos-field evos-mt-8">
-										<label class="evos-lbl">分类法白名单（已按当前站点自动填入公开分类法，可直接增删改后保存；每行或逗号一个）</label>
-										<textarea name="<?php echo esc_attr( Options::OPT ); ?>[archive_taxonomies]" rows="3" class="evos-input evos-mono" placeholder="category&#10;post_tag&#10;product_cat"><?php echo esc_html( ArchiveTranslator::editorWhitelistLines() ); ?></textarea>
-										<p class="evos-hint">首次保存即固化为当前清单——此后站点新注册的分类法不再自动加入，需在此手动补一行。</p>
+										<label class="evos-lbl">分类法白名单（留空自动探测全部公开分类法；启用后已填入当前列表，每行或逗号一个）</label>
+										<textarea name="<?php echo esc_attr( Options::OPT ); ?>[archive_taxonomies]" rows="3" class="evos-input evos-mono" placeholder="<?php echo esc_attr( $archPlaceholder ); ?>"><?php echo esc_textarea( $archTextareaVal ); ?></textarea>
+										<p class="evos-hint">保存非空清单后即固化为白名单；清空保存则恢复自动探测全部公开分类法。</p>
 									</div>
 									<div class="evos-btn-row evos-mt-10">
-										<button type="button" class="evos-btn evos-btn--pri" id="evotBtnAutoArchives">自动全部翻译（后台推进）</button>
+										<button type="button" class="evos-btn evos-btn--pri" id="evotBtnAutoArchives"<?php echo $archAutoActive ? ' disabled data-archive-auto-active="1"' : ''; ?><?php echo '' !== $archAutoNote ? ' data-archive-last-note="' . esc_attr( $archAutoNote ) . '"' : ''; ?>>自动全部翻译（后台推进）</button>
 										<button type="button" class="evos-btn evos-btn--sec" id="evotBtnScanArchives">扫描并翻译归档页</button>
-										<button type="button" class="evos-btn evos-btn--sec" id="evotBtnAutoArchivesStop" hidden>停止自动推进</button>
-										<span class="evos-hint" id="evotScanArchivesHint"></span>
+										<button type="button" class="evos-btn evos-btn--sec" id="evotBtnAutoArchivesStop"<?php echo $archAutoActive ? '' : ' hidden'; ?>>停止自动推进</button>
+										<span class="evos-hint" id="evotScanArchivesHint"><?php echo esc_html( $archAutoNote ); ?></span>
 									</div>
 
 									<div class="evos-grid-2 evos-mt-10">

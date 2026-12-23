@@ -559,10 +559,14 @@ final class DomExtractor {
 		}
 
 		$segments = self::scanHtmlSegments( $html );
-		// v1.4.0/v1.4.4: Merge registered 0-SQL JS dictionary strings (`ctx = 'js_ui'`) ONLY when HTML fetch succeeded
-		// (never fabricate `$total > 0` and fake `coverage_pct: 0` when homepage fetch failed!).
-		$frontId = (int) get_option( 'page_on_front' );
-		if ( $fetchOk && '' !== trim( $html ) && ( 0 === $post_id || ( $frontId > 0 && $post_id === $frontId ) ) && class_exists( __NAMESPACE__ . '\\FormBridge' ) ) {
+		// v1.4.0/v1.4.4/v1.5.3: Merge registered 0-SQL JS dictionary strings (`ctx = 'js_ui'`) ONLY when HTML fetch succeeded
+		// AND the bundle targets the homepage (or caller explicitly sets `$options['include_js'] = true`), so archive URLs
+		// extracted with `post_id = 0` are never polluted with site-wide `js_ui` strings.
+		$frontId          = (int) get_option( 'page_on_front' );
+		$isHomepageBundle = ( ( $frontId > 0 && $post_id === $frontId )
+			|| ( 0 === $post_id && ( '' === trim( $url ) || rtrim( $srcUrl, '/' ) === rtrim( (string) home_url( '/' ), '/' ) ) ) );
+		$includeJs        = array_key_exists( 'include_js', $options ) ? (bool) $options['include_js'] : $isHomepageBundle;
+		if ( $fetchOk && '' !== trim( $html ) && $includeJs && class_exists( __NAMESPACE__ . '\\FormBridge' ) ) {
 			foreach ( FormBridge::allRegisteredStrings() as $jsStr ) {
 				$norm = BundleStore::normalize( $jsStr );
 				if ( '' === $norm || Glossary::isNonTranslatableToken( $norm ) ) {

@@ -10,7 +10,7 @@
 [![WordPress](https://img.shields.io/badge/WordPress-5.8%2B-0f172a?style=flat-square)](https://wordpress.org/)
 [![PHP](https://img.shields.io/badge/PHP-7.4%2B-4f46e5?style=flat-square)](https://www.php.net/)
 [![Security](https://img.shields.io/badge/红队加固-5层REST防爆破%20%2B%20零XSS%20%2B%20SSRF锁-16a34a?style=flat-square)](./SECURITY.md)
-[![Tests](https://img.shields.io/badge/回归门禁-814%20项断言全通-09090b?style=flat-square)](#验证与开发)
+[![Tests](https://img.shields.io/badge/回归门禁-970%20项断言全通-09090b?style=flat-square)](#验证与开发)
 [![License](https://img.shields.io/badge/许可证-GPLv2%2B-64748b?style=flat-square)](./LICENSE)
 
 [核心优势对比](#为什么我们比市面上的多语言插件更好) ·
@@ -25,6 +25,18 @@
 ---
 
 **核心一句话**：把传统多语言插件的“碎词机翻 + 大表慢查询 + 拖垮 Google 收录”彻底重写——**前台 `0` 次 SQL 查询、整句级母语语序重排、未满 `95%` 自动防收录保护、静态页一次精翻永久锁死、日更博客全自动翻译，并通过开放 REST API 原生支持任意 AI 编程工具（Cursor / Claude Code / Codex / Windsurf / ZCode / Antigravity 等）一键零 API 费远程接管与每日定时增量巡检。**
+
+---
+
+## v1.5.3 更新说明（可选归档页翻译与收录通道 · 感谢 `@dcwml` PR #2 + 深度加固）
+
+1. **分类 / 标签 / 自定义分类法与 CPT 归档页整页翻译与收录（默认关闭、手工开启）**：
+   - 新增独立开关 `translate_archives`（默认 `0` 关闭，老站升级零影响），开启后自动枚举白名单内分类法（支持手动白名单，默认排除 `post_format` 等系统分类）与公开 CPT 归档页，整页扫描进 `post_id=0` 全站词典（0 改动前台渲染热路径）；
+   - 以负数键 `-(term_id)` / 保留段 CPT 键写入 `coverage.php` 独立跟踪门禁（不污染首页/页面统计大盘），达标后自动解锁 `index, follow`、加入 `hreflang` 集群并注入 Rank Math / Yoast / 独立 XML Sitemap；从未扫描的归档页以及作者/日期/搜索/404 依旧严格 `noindex, follow` 且绝不泄露 `hreflang`。
+2. **双模式全打通（模式 B 无人值守自动推进 + 模式 A 零 API 费接管）与审查加固**：
+   - **模式 B**：后台提供「扫描并翻译归档页」与「自动全部翻译（后台推进）」（首轮 35s 防 Cloudflare 524 超时，WP-Cron 后台每轮 120s 自动续跑，50 轮 / 6 小时 / 30 分钟锁停滞三重熔断，刷新后台自动恢复进度与停止按钮）；支持 `wp evot scan-archives` 与分类保存延迟重扫；
+   - **模式 A（零 API 费）**：新增 `GET /archives/work` + `POST /archives/submit`（5 层鉴权、短 ID、TM 自动补全与 5 维完整性校验）；
+   - **深度安全与 SEO 加固**：拦截 Rank Math / Yoast 分类级显式 `noindex`、关闭开关立即停发 Sitemap、LLM 全失败不写假 `0.0` 防 `gate=0` 误解锁、按缺失语种分组零重复翻、批量仅编译 1 次快照、停用/卸载完整清理 Cron 与选项，回归测试扩充至 **970 项断言**。
 
 ---
 
@@ -168,7 +180,7 @@
 |---|---|---|---|---|
 | **前台数据库开销** | **`0` 次 SQL 查询**（`O(1)` 编译态 PHP 快照直驻 OPcache） | 动辄 `500MB–1GB` `FULLTEXT` 字典大表，高并发慢查询拖垮服务器 | 多表复杂 JOIN + 拷贝整站多份文章记录，后台与前端均变慢 | 依赖外部代理/CDN 转发，存在延迟与第三方单点风险 |
 | **翻译质量与语序** | **整句 `<b1>`/`<a1>` 块级重排**，带加粗/内链长句可按母语自然倒装，零 XSS 白名单还原 | 按 DOM 碎节点切词，加粗/链接前后割裂，阿语/俄语/西语语序生硬 | 靠人工逐页建副本或普通机翻接口，维护成本极高 | 普通机翻为主，难以做行业人设与买手词本地化 |
-| **Google 多语收录保护** | **独创 `95%` 完稿收录门禁**：未达标页面与未译归档页自动 `noindex` 且移出 `hreflang`/Sitemap，达标自动放行 | 无完稿门禁，半成品机翻页直接喂给 Google，极易触发 **「已抓取-当前未编入索引」** | 需人工逐页管控索引状态，极易漏配 | 开通即全站暴露机翻页，易稀释全站抓取配额 |
+| **Google 多语收录保护** | **独创 `95%` 完稿收录门禁**：未达标页面与未收录归档页自动 `noindex` 且移出 `hreflang`/Sitemap，达标自动放行（归档页可选开启 v1.5.3 翻译收录通道） | 无完稿门禁，半成品机翻页直接喂给 Google，极易触发 **「已抓取-当前未编入索引」** | 需人工逐页管控索引状态，极易漏配 | 开通即全站暴露机翻页，易稀释全站抓取配额 |
 | **多语 SEO（Title/Meta/FAQ）** | **Track A 母语买手词重写**（严格控字 `Title ≤ 65` / `Meta ≤ 158` + JSON-LD + 原生联动 Rank Math Sitemap） | 仅字面直译标题，且机翻 URL Slug 极易引发大面积 404/重定向 | 配置项极度繁琐，学习成本高 | 很难深度定制本地采购商搜索词 |
 | **长期费用与扩展性** | **开源免费（GPL-2.0）**；静态页 SHA-1 永久锁零重翻费；支持**任意 AI 编程助手零 API 费接管**或直连 DeepSeek / Gemini / OpenAI / Claude 等最新模型 | Pro 年费 + 昂贵翻译额度 | 每年续费，多站点授权贵 | 按字数与月访问量阶梯收年费，流量一大账单飙升 |
 | **外贸询盘转化闭环** | **原生内置 CF7 7 国校验本地化 + 自动在询盘邮件附带访客语种与来源外语 URL + 按页媒体/PDF 替换** | 需额外插件或手写代码折腾 | 表单联动配置复杂 | 难以无缝打通本地 CF7 与 CRM 归因 |
@@ -185,7 +197,7 @@
    - 单遍词法扫描严格隔离 `<script>`、`<style>` 与 `<!-- HTML 注释 -->`，原生保留 `popover`、`focusgroup`、`hidden="until-found"` 等现代属性，同时自动本地化 `<textarea>` 的 `placeholder` 与 `aria-label`。
 3. **独创「95% 完稿收录门禁」保护 Google 权重**
    - 任何单页某语种覆盖率未满 **`95%`**（阈值可调）时，自动输出 `noindex, follow`，并将其从 `hreflang` 集群与 XML Sitemap 中隐藏；翻译达标瞬间自动解锁 `index, follow` 并写入 `hreflang` 与 Rank Math 多语 Sitemap。
-   - 未翻译的归档页（分类、标签、作者、日期、搜索、404）严格兜底 `noindex, follow`，杜绝空壳页拖垮全站质量分。
+   - 归档页按同样门禁管理：开启 **归档页翻译通道（v1.5.3，默认关）** 后，分类 / 标签 / 自定义分类法与 CPT 归档页整页扫描进全站词典（term 名称、描述、归档模板文案、SEO 标题/描述全覆盖），达标自动放行收录并进 hreflang 与分类 Sitemap；**从未扫描的归档页以及作者、日期、搜索、404** 严格兜底 `noindex, follow`，杜绝空壳页拖垮全站质量分。
 4. **静态页永久锁死 + 日更文章全自动**
    - **静态页 SHA-1 永久锁定**：首页、产品页、工厂页精翻锁死（`status=2`），原文不变永远不重复花钱重翻；
    - **日更文章异步队列**：发布新博客自动入队，后台静默按设定好的品牌人设与术语锁完成语义翻译，支持 **DeepSeek / Google Gemini / OpenAI / Anthropic Claude** 全系最新模型或任意 OpenAI 兼容接口（Qwen / Moonshot / OpenRouter / 硅基流动 / vLLM），**模型 ID 完全开放手填、永不锁死旧版本**。
@@ -320,7 +332,7 @@ wp evolutiontranslate rotate_key             # 一键轮换 REST API 接管密�
 
 ## 验证与开发
 
-本插件自带零外部依赖的回归测试套件（`v1.5.2` 共 **814 项断言**）：
+本插件自带零外部依赖的回归测试套件（`v1.5.3` 共 **970 项断言**）：
 
 ```bash
 php -l evolution-translate.php

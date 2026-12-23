@@ -113,6 +113,7 @@ final class Plugin {
 		QueueWorker::unscheduleCron();
 		Notifier::unscheduleAll();
 		UpgradeAuditor::unschedule();
+		ArchiveTranslator::unschedule();
 		flush_rewrite_rules( false );
 	}
 }

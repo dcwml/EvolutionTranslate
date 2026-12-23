@@ -17,16 +17,25 @@ final class CacheBridge {
 	 * immediately syncs active language prefixes into EvolutionCache (`config.json`).
 	 */
 	public static function boot(): void {
-		add_action( 'update_option_' . Options::OPT, array( __CLASS__, 'onSettingsUpdated' ), 10, 0 );
-		add_action( 'add_option_' . Options::OPT, array( __CLASS__, 'onSettingsUpdated' ), 10, 0 );
+		add_action( 'update_option_' . Options::OPT, array( __CLASS__, 'onSettingsUpdated' ), 10, 2 );
+		add_action( 'add_option_' . Options::OPT, array( __CLASS__, 'onSettingsUpdated' ), 10, 2 );
 	}
 
 	/**
-	 * Triggered after settings persist; resets Options static cache and syncs EvolutionCache prefixes.
+	 * Triggered after settings persist; resets Options static cache, syncs EvolutionCache prefixes,
+	 * and flushes cached pages/sitemaps when the archive-channel toggle flips so stale `noindex`/`hreflang` HTML never lingers.
+	 *
+	 * @param mixed $old_value Previous option value (or option name on `add_option`).
+	 * @param mixed $new_value Updated option value.
 	 */
-	public static function onSettingsUpdated(): void {
+	public static function onSettingsUpdated( $old_value = null, $new_value = null ): void {
 		Options::flushRuntimeCache();
 		self::syncLangPrefixes();
+		if ( is_array( $old_value ) && is_array( $new_value )
+			&& ( (int) ( $old_value['translate_archives'] ?? 0 ) !== (int) ( $new_value['translate_archives'] ?? 0 ) )
+		) {
+			self::purgePost( 0 );
+		}
 	}
 
 	/**
@@ -134,6 +143,70 @@ final class CacheBridge {
 		do_action( 'evot_after_purge_urls', $urls, $post_id, $langs );
 
 		return $urls;
+	}
+
+	/**
+	 * Precision-purge an explicit list of absolute URLs (e.g. archive source + localized URLs)
+	 * without flushing the entire site's page cache or Cloudflare zone.
+	 *
+	 * @param array<int,string> $urls  Absolute URLs to invalidate.
+	 * @param array<int,string> $langs Optional affected language codes (passed to `evot_after_purge_urls`).
+	 * @return array<int,string> Purged absolute URLs (empty when `cache_synergy` is disabled or `$urls` is empty).
+	 */
+	public static function purgeUrls( array $urls, array $langs = array() ): array {
+		$cacheSynergy = (bool) Options::get( 'cache_synergy', 1 );
+
+		// Sitemap XML freshness is SEO correctness, not a page-cache preference.
+		self::invalidateYoastSitemapCache( 0 );
+
+		if ( ! $cacheSynergy ) {
+			return array();
+		}
+
+		$clean = array();
+		foreach ( $urls as $u ) {
+			$u = trim( (string) $u );
+			if ( '' !== $u && ! in_array( $u, $clean, true ) ) {
+				$clean[] = $u;
+			}
+		}
+		if ( empty( $clean ) ) {
+			return array();
+		}
+
+		// 1) EvolutionCache / FeatherCache precision URL purge.
+		if ( class_exists( '\\FeatherCache\\PurgeIndex' ) && method_exists( '\\FeatherCache\\PurgeIndex', 'purgeUrls' ) ) {
+			try {
+				\FeatherCache\PurgeIndex::purgeUrls( $clean );
+			} catch ( \Throwable $e ) {
+				// Fail-open.
+			}
+		} elseif ( class_exists( '\\FeatherCache\\CacheStore' ) && method_exists( '\\FeatherCache\\CacheStore', 'flush' ) ) {
+			try {
+				\FeatherCache\CacheStore::flush( false );
+			} catch ( \Throwable $e ) {
+				// Fail-open.
+			}
+		}
+
+		// 1b) Optional EvolutionCache Cloudflare edge bridge if present on the site.
+		if ( class_exists( '\\FeatherCache\\Cloudflare' ) && method_exists( '\\FeatherCache\\Cloudflare', 'purgeUrls' ) ) {
+			try {
+				\FeatherCache\Cloudflare::purgeUrls( $clean );
+			} catch ( \Throwable $e ) {
+				// Fail-open.
+			}
+		}
+
+		// 2) Standard LiteSpeed / extensible edge-CDN hook.
+		if ( function_exists( 'do_action' ) ) {
+			foreach ( $clean as $u ) {
+				do_action( 'litespeed_purge_url', $u );
+			}
+			do_action( 'evot_after_purge_urls', $clean, 0, $langs );
+		}
+
+		return $clean;
 	}
 
 	/**

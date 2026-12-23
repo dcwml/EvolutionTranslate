@@ -3976,6 +3976,8 @@ evot_assert( true === $cancelled && null === ArchiveTranslator::autoState() && 0
 // Restore default-off state for the remainder of the suite.
 Options::patch( array( 'translate_archives' => 0, 'archive_taxonomies' => array() ) );
 
+require __DIR__ . '/v153-archives-hardening.php';
+
 // Clean temporary test directory.
 $it = new RecursiveIteratorIterator(
 	new RecursiveDirectoryIterator( WP_CONTENT_DIR, RecursiveDirectoryIterator::SKIP_DOTS ),

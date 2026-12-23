@@ -10,7 +10,7 @@
 [![WordPress](https://img.shields.io/badge/WordPress-5.8%2B-0f172a?style=flat-square)](https://wordpress.org/)
 [![PHP](https://img.shields.io/badge/PHP-7.4%2B-4f46e5?style=flat-square)](https://www.php.net/)
 [![Security](https://img.shields.io/badge/红队加固-5层REST防爆破%20%2B%20零XSS%20%2B%20SSRF锁-16a34a?style=flat-square)](./SECURITY.md)
-[![Tests](https://img.shields.io/badge/回归门禁-814%20项断言全通-09090b?style=flat-square)](#验证与开发)
+[![Tests](https://img.shields.io/badge/回归门禁-970%20项断言全通-09090b?style=flat-square)](#验证与开发)
 [![License](https://img.shields.io/badge/许可证-GPLv2%2B-64748b?style=flat-square)](./LICENSE)
 
 [核心优势对比](#为什么我们比市面上的多语言插件更好) ·
@@ -25,6 +25,18 @@
 ---
 
 **核心一句话**：把传统多语言插件的“碎词机翻 + 大表慢查询 + 拖垮 Google 收录”彻底重写——**前台 `0` 次 SQL 查询、整句级母语语序重排、未满 `95%` 自动防收录保护、静态页一次精翻永久锁死、日更博客全自动翻译，并通过开放 REST API 原生支持任意 AI 编程工具（Cursor / Claude Code / Codex / Windsurf / ZCode / Antigravity 等）一键零 API 费远程接管与每日定时增量巡检。**
+
+---
+
+## v1.5.3 更新说明（可选归档页翻译与收录通道 · 感谢 `@dcwml` PR #2 + 深度加固）
+
+1. **分类 / 标签 / 自定义分类法与 CPT 归档页整页翻译与收录（默认关闭、手工开启）**：
+   - 新增独立开关 `translate_archives`（默认 `0` 关闭，老站升级零影响），开启后自动枚举白名单内分类法（支持手动白名单，默认排除 `post_format` 等系统分类）与公开 CPT 归档页，整页扫描进 `post_id=0` 全站词典（0 改动前台渲染热路径）；
+   - 以负数键 `-(term_id)` / 保留段 CPT 键写入 `coverage.php` 独立跟踪门禁（不污染首页/页面统计大盘），达标后自动解锁 `index, follow`、加入 `hreflang` 集群并注入 Rank Math / Yoast / 独立 XML Sitemap；从未扫描的归档页以及作者/日期/搜索/404 依旧严格 `noindex, follow` 且绝不泄露 `hreflang`。
+2. **双模式全打通（模式 B 无人值守自动推进 + 模式 A 零 API 费接管）与审查加固**：
+   - **模式 B**：后台提供「扫描并翻译归档页」与「自动全部翻译（后台推进）」（首轮 35s 防 Cloudflare 524 超时，WP-Cron 后台每轮 120s 自动续跑，50 轮 / 6 小时 / 30 分钟锁停滞三重熔断，刷新后台自动恢复进度与停止按钮）；支持 `wp evot scan-archives` 与分类保存延迟重扫；
+   - **模式 A（零 API 费）**：新增 `GET /archives/work` + `POST /archives/submit`（5 层鉴权、短 ID、TM 自动补全与 5 维完整性校验）；
+   - **深度安全与 SEO 加固**：拦截 Rank Math / Yoast 分类级显式 `noindex`、关闭开关立即停发 Sitemap、LLM 全失败不写假 `0.0` 防 `gate=0` 误解锁、按缺失语种分组零重复翻、批量仅编译 1 次快照、停用/卸载完整清理 Cron 与选项，回归测试扩充至 **970 项断言**。
 
 ---
 
@@ -320,7 +332,7 @@ wp evolutiontranslate rotate_key             # 一键轮换 REST API 接管密�
 
 ## 验证与开发
 
-本插件自带零外部依赖的回归测试套件（`v1.5.2` 共 **814 项断言**）：
+本插件自带零外部依赖的回归测试套件（`v1.5.3` 共 **970 项断言**）：
 
 ```bash
 php -l evolution-translate.php
